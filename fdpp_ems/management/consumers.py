@@ -144,7 +144,8 @@ class BiometricConsumer(AsyncWebsocketConsumer):
                 return {"type": "error", "error": "Employee inactive", "emp_id": emp_id}
             
             # Prepare the exact data structure your frontend UI needs
-            shift_name = employee.current_shift.name if employee.current_shift else "N/A"
+            current_shift = employee.get_current_shift()
+            shift_name = current_shift.name if current_shift else "N/A"
             attendance_info = {
                 "emp_id": employee.emp_id,
                 "employee_name": employee.name,

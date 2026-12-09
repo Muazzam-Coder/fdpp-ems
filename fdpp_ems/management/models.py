@@ -162,19 +162,38 @@ class Employee(models.Model):
 
     def get_shift_for_date(self, target_date):
         """Get the EmployeeShiftHistory entry active on a given date."""
-        return EmployeeShiftHistory.objects.filter(
-            employee=self,
-            from_date__lte=target_date
-        ).filter(
-            models.Q(to_date__isnull=True) | models.Q(to_date__gte=target_date)
-        ).order_by('-from_date').first()
+        entries = self._get_shift_history_entries()
+        return next((entry for entry in entries if (
+            entry.from_date <= target_date and
+            (entry.to_date is None or entry.to_date >= target_date)
+        )), None)
+
+    def _get_shift_history_entries(self):
+        """Reuse prefetched or cached history while evaluating dated shifts."""
+        prefetched = getattr(self, '_prefetched_objects_cache', {}).get('shift_history')
+        if prefetched is not None:
+            return list(prefetched)
+        if not hasattr(self, '_shift_history_entries_cache'):
+            self._shift_history_entries_cache = list(
+                EmployeeShiftHistory.objects.filter(employee=self)
+                .select_related('shift').order_by('-from_date')
+            )
+        return self._shift_history_entries_cache
 
     def get_active_shift_entry(self):
         """Get the currently active EmployeeShiftHistory entry."""
-        return EmployeeShiftHistory.objects.filter(
-            employee=self,
-            to_date__isnull=True
-        ).order_by('-from_date').first()
+        return next((entry for entry in self._get_shift_history_entries()
+                     if entry.to_date is None), None)
+
+    def get_current_shift(self):
+        """Return the shift effective today, preferring dated assignment history."""
+        current_entry = self.get_shift_for_date(timezone.now().date())
+        if current_entry:
+            return current_entry.shift
+        # Keep supporting employees created before shift history was introduced.
+        if not self._get_shift_history_entries():
+            return self.current_shift
+        return None
 
 
 class EmployeeShiftHistory(models.Model):
@@ -321,14 +340,18 @@ def get_employee_shift_times(employee, target_date=None):
     """Get shift start/end times for an employee, using EmployeeShiftHistory.
     Returns (start_time, end_time) or (None, None) if no shift found.
     """
-    if target_date:
-        entry = employee.get_shift_for_date(target_date)
-    else:
-        entry = employee.get_active_shift_entry()
-    if entry and entry.shift:
-        return (entry.shift_start_time or entry.shift.start_time,
-                entry.shift_end_time or entry.shift.end_time)
-    if employee.current_shift:
+    target_date = target_date or timezone.now().date()
+    entry = employee.get_shift_for_date(target_date)
+    if entry:
+        shift = entry.shift
+        return (
+            entry.shift_start_time or (shift.start_time if shift else None),
+            entry.shift_end_time or (shift.end_time if shift else None),
+        )
+    # The FK is a compatibility fallback only for employees with no dated
+    # assignments. Falling back to it after a history gap would apply the
+    # wrong shift to historical attendance.
+    if employee.current_shift and not employee._get_shift_history_entries():
         return (employee.current_shift.start_time, employee.current_shift.end_time)
     return (None, None)
 
@@ -363,9 +386,17 @@ LATE_GRACE_MINUTES = getattr(settings, 'LATE_GRACE_MINUTES', 10)
 
 def get_approved_overtime_for_date(employee, target_date):
     """Returns the first approved Overtime record for an employee on a date, or None."""
-    return Overtime.objects.filter(
-        employee=employee, date=target_date, status='approved'
-    ).first()
+    prefetched = getattr(employee, '_prefetched_objects_cache', {}).get('overtimes')
+    if prefetched is not None:
+        return next((overtime for overtime in prefetched
+                     if overtime.date == target_date and overtime.status == 'approved'), None)
+    if not hasattr(employee, '_approved_overtime_cache'):
+        employee._approved_overtime_cache = {}
+    if target_date not in employee._approved_overtime_cache:
+        employee._approved_overtime_cache[target_date] = Overtime.objects.filter(
+            employee=employee, date=target_date, status='approved'
+        ).first()
+    return employee._approved_overtime_cache[target_date]
 
 
 def get_overtime_max_allowed(employee, check_in_dt):
@@ -491,6 +522,41 @@ class Attendance(models.Model):
             shift_start = timezone.make_aware(shift_start, self.check_in.tzinfo)
         # Respect configured grace period
         return self.check_in > (shift_start + timedelta(minutes=LATE_GRACE_MINUTES))
+
+    @property
+    def calculated_status(self):
+        """Calculate present status from the saved punch and shift for its date."""
+        if self.status not in ('on_time', 'late') or not self.check_in:
+            return self.status
+        shift_start, _ = get_employee_shift_times(self.employee, self.date)
+        if shift_start is None:
+            return self.status
+        return 'late' if self.is_late else 'on_time'
+
+    @property
+    def calculated_late_message(self):
+        """Rebuild the late message from the saved punch and assigned shift."""
+        if not self.check_in or self.calculated_status not in ('on_time', 'late'):
+            return self.message_late
+
+        shift_start, _ = get_employee_shift_times(self.employee, self.date)
+        if shift_start is None:
+            return self.message_late
+        if self.calculated_status == 'on_time':
+            return 'On time'
+
+        shift_start_dt = datetime.combine(self.date, shift_start)
+        if self.check_in.tzinfo is not None and timezone.is_aware(self.check_in):
+            shift_start_dt = timezone.make_aware(shift_start_dt, self.check_in.tzinfo)
+        total_minutes = max(0, int((self.check_in - shift_start_dt).total_seconds() / 60))
+        hours, minutes = divmod(total_minutes, 60)
+        if hours and minutes:
+            delay = f'{hours}h {minutes}m'
+        elif hours:
+            delay = f'{hours}h'
+        else:
+            delay = f'{minutes}m'
+        return f'{delay} late'
 
 
 class PaidLeave(models.Model):
