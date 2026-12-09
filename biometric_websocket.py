@@ -40,7 +40,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'fdpp_ems'))
 django.setup()
 
 # ============ CONFIGURATION ============
-DEVICE_IP = os.environ.get('DEVICE_IP', '192.168.1.202')
+DEVICE_IP = os.environ.get('DEVICE_IP', '192.168.1.199')
 DEVICE_PORT = int(os.environ.get('DEVICE_PORT', '4370'))
 DEVICE_TIMEOUT = 10
 
