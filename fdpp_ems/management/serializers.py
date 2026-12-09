@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from django.contrib.auth.models import User
+from django.utils import timezone
 from .models import (
     Employee, Attendance, PaidLeave, Shift, UserAccessLevel,
     UserProfile, EmployeeShiftHistory, Holiday, Overtime, Salary,
@@ -402,6 +403,21 @@ class EmployeeSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['emp_id', 'last_modified']
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        current_shift = instance.get_current_shift()
+        current_entry = instance.get_shift_for_date(timezone.now().date())
+        data['current_shift'] = current_shift.pk if current_shift else None
+        if current_shift:
+            shift_detail = ShiftSerializer(current_shift, context=self.context).data
+            if current_entry:
+                shift_detail['start_time'] = current_entry.shift_start_time or current_shift.start_time
+                shift_detail['end_time'] = current_entry.shift_end_time or current_shift.end_time
+            data['current_shift_detail'] = shift_detail
+        else:
+            data['current_shift_detail'] = None
+        return data
+
     def create(self, validated_data):
         relatives = validated_data.pop('relatives', [])
         user_data = validated_data.pop('user', {})
@@ -456,6 +472,12 @@ class AttendanceSerializer(serializers.ModelSerializer):
             'total_hours_value', 'created_at', 'updated_at'
         ]
         read_only_fields = ['created_at', 'updated_at', 'check_in', 'check_out']
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data['status'] = instance.calculated_status
+        data['message_late'] = instance.calculated_late_message
+        return data
 
     def get_total_hours(self, obj):
         return format_hours_display(obj.total_hours)

@@ -25,7 +25,7 @@ from .serializers import (
     ComprehensiveReportInputSerializer,
     ActivityLogSerializer,
 )
-from django.db.models import Q
+from django.db.models import Q, Prefetch
 from datetime import datetime, timedelta, date, time
 from decimal import Decimal
 from django.utils import timezone
@@ -43,6 +43,23 @@ try:
 except Exception:
     openpyxl = None
     get_column_letter = None
+
+
+def attendance_queryset_with_related(queryset):
+    """Load employee shift history and approved overtime in batched queries."""
+    return queryset.select_related(
+        'employee', 'employee__current_shift'
+    ).prefetch_related(
+        Prefetch(
+            'employee__shift_history',
+            queryset=EmployeeShiftHistory.objects.select_related('shift').order_by('-from_date'),
+        ),
+        Prefetch(
+            'employee__overtimes',
+            queryset=Overtime.objects.filter(status='approved'),
+        ),
+    )
+
 
 def broadcast_biometric_event_async(event_type, payload_data, group_name="biometric_device"):
     """Dispatches WebSocket group_send asynchronously in a daemon thread so HTTP response returns immediately (< 30ms) without blocking."""
@@ -137,10 +154,10 @@ def parse_date_range_params(request):
 
 def build_employee_detailed_logs(employee, start_date, end_date):
     """Generate detailed breakdown of all punch sessions and daily summaries for an employee."""
-    attendances = Attendance.objects.filter(
+    attendances = attendance_queryset_with_related(Attendance.objects.filter(
         employee=employee,
         date__range=[start_date, end_date]
-    ).order_by('date', 'check_in')
+    ).order_by('date', 'check_in'))
 
     att_map = {}
     for att in attendances:
@@ -156,17 +173,18 @@ def build_employee_detailed_logs(employee, start_date, end_date):
     overtimes = {o.date: o for o in Overtime.objects.filter(employee=employee, date__range=[start_date, end_date], status='approved')}
 
     shift_info = None
-    if employee.current_shift:
-        st = employee.current_shift.start_time
-        et = employee.current_shift.end_time
+    current_shift = employee.get_current_shift()
+    if current_shift:
+        st = current_shift.start_time
+        et = current_shift.end_time
         st_str = st.strftime('%I:%M %p') if st else ''
         et_str = et.strftime('%I:%M %p') if et else ''
         shift_info = {
-            "id": employee.current_shift.id,
-            "name": employee.current_shift.name,
+            "id": current_shift.id,
+            "name": current_shift.name,
             "start_time": st_str,
             "end_time": et_str,
-            "working_hours": f"{st_str} - {et_str}" if (st_str and et_str) else employee.current_shift.name
+            "working_hours": f"{st_str} - {et_str}" if (st_str and et_str) else current_shift.name
         }
 
     daily_logs = []
@@ -210,7 +228,7 @@ def build_employee_detailed_logs(employee, start_date, end_date):
             day_hours = round(sum(a.total_hours for a in day_atts), 2)
             total_worked_hours += day_hours
 
-            is_late_day = any(a.status == 'late' for a in day_atts)
+            is_late_day = any(a.calculated_status == 'late' for a in day_atts)
             if is_late_day:
                 late_arrivals_count += 1
             status_val = 'late' if is_late_day else 'on_time'
@@ -224,8 +242,8 @@ def build_employee_detailed_logs(employee, start_date, end_date):
                     "check_out_formatted": a.check_out.strftime('%I:%M:%S %p') if a.check_out else "--:--",
                     "total_hours": format_hours_display(a.total_hours),
                     "total_hours_value": float(a.total_hours),
-                    "status": a.status,
-                    "message_late": a.message_late,
+                    "status": a.calculated_status,
+                    "message_late": a.calculated_late_message,
                     "is_late": a.is_late,
                 })
 
@@ -239,7 +257,7 @@ def build_employee_detailed_logs(employee, start_date, end_date):
                 "total_hours_value": day_hours,
                 "total_sessions": len(day_atts),
                 "is_late": is_late_day,
-                "late_message": first_att.message_late or ("Late arrival" if is_late_day else "On time"),
+                "late_message": first_att.calculated_late_message or ("Late arrival" if is_late_day else "On time"),
                 "overtime_hours": float(ot_rec.total_hours) if ot_rec else 0.0,
                 "sessions": sessions_data
             })
@@ -365,7 +383,12 @@ def build_absent_entries(report_date, request=None):
     current_time = datetime.now().time()
     today = timezone.now().date()
 
-    active_employees = Employee.objects.filter(status='active')
+    active_employees = Employee.objects.filter(status='active').prefetch_related(
+        Prefetch(
+            'shift_history',
+            queryset=EmployeeShiftHistory.objects.select_related('shift').order_by('-from_date'),
+        )
+    )
     attendances = Attendance.objects.filter(date=report_date)
     present_employee_ids = set(attendances.values_list('employee', flat=True).distinct())
 
@@ -477,9 +500,9 @@ class AuthViewSet(viewsets.ViewSet):
                     "designation": employee.designation,
                     "phone": employee.phone,
                     "CNIC": employee.CNIC,
-                    "shift_type": employee.current_shift.name if employee.current_shift else None,
-                    "current_shift": employee.current_shift.id if employee.current_shift else None,
-                    "current_shift_name": employee.current_shift.name if employee.current_shift else None,
+                    "shift_type": employee.get_current_shift().name if employee.get_current_shift() else None,
+                    "current_shift": employee.get_current_shift().id if employee.get_current_shift() else None,
+                    "current_shift_name": employee.get_current_shift().name if employee.get_current_shift() else None,
                     "profile_img": f"http://{settings.SERVER_IP}:{settings.SERVER_PORT}{employee.profile_img.url}" if employee.profile_img else None
                 }
             }, status=status.HTTP_201_CREATED)
@@ -851,7 +874,7 @@ class AttendanceFilter(filters.FilterSet):
     date_from = filters.DateFilter(field_name="date", lookup_expr='gte')
     date_to = filters.DateFilter(field_name="date", lookup_expr='lte')
     employee = filters.CharFilter(field_name="employee__emp_id")
-    status = filters.CharFilter(field_name="status")
+    status = filters.CharFilter(method='filter_status')
     search = filters.CharFilter(method='filter_search')
 
     class Meta:
@@ -866,6 +889,15 @@ class AttendanceFilter(filters.FilterSet):
             Q(employee__emp_id__icontains=value)
         )
 
+    def filter_status(self, queryset, name, value):
+        # Status is recalculated from each saved check-in and the shift active
+        # on its attendance date, so filter against that same live value.
+        matching_ids = [
+            attendance.pk for attendance in queryset
+            if attendance.calculated_status == value
+        ]
+        return queryset.filter(pk__in=matching_ids)
+
 class EmployeeFilter(filters.FilterSet):
     employee_id = filters.NumberFilter(field_name="emp_id", lookup_expr='exact')
     employee_name = filters.CharFilter(field_name="name", lookup_expr='icontains')
@@ -875,14 +907,26 @@ class EmployeeFilter(filters.FilterSet):
     class Meta:
         model = Employee
         fields = ['employee_id', 'employee_name', 'status', 'current_shift']
-
+class EmployeePagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = 'page_size'
+    max_page_size = 100
 class EmployeeViewSet(viewsets.ModelViewSet):
     queryset = Employee.objects.all().order_by('emp_id')
+    pagination_class = EmployeePagination
     serializer_class = EmployeeSerializer
     filterset_class = EmployeeFilter
     filter_backends = (filters.DjangoFilterBackend,)
     lookup_field = 'emp_id'  # Use emp_id for URL lookups like /employees/EMP001/
     permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return super().get_queryset().prefetch_related(
+            Prefetch(
+                'shift_history',
+                queryset=EmployeeShiftHistory.objects.select_related('shift').order_by('-from_date'),
+            )
+        )
 
     def perform_create(self, serializer):
         employee = serializer.save()
@@ -900,7 +944,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 'name': employee.name,
                 'designation': employee.designation,
                 'status': employee.status,
-                'current_shift': employee.current_shift.name if employee.current_shift else None
+                'current_shift': employee.get_current_shift().name if employee.get_current_shift() else None
             }
         )
 
@@ -1130,11 +1174,11 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 )
             }
 
-            attendances = Attendance.objects.filter(
+            attendances = attendance_queryset_with_related(Attendance.objects.filter(
                 employee=employee,
                 date__gte=period_start,
                 date__lte=period_end
-            )
+            ))
             att_map = {}
             for att in attendances:
                 if att.date not in att_map:
@@ -1265,15 +1309,16 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             else:
                 return Response({"error": "Invalid period. Use: day, week, month, or custom"}, status=status.HTTP_400_BAD_REQUEST)
 
-        attendances = Attendance.objects.filter(
+        attendances = attendance_queryset_with_related(Attendance.objects.filter(
             employee=employee,
             date__range=[start_date, end_date]
-        ).order_by('-date')
+        ).order_by('-date'))
 
         total_hours = round(sum(att.total_hours for att in attendances), 2)
         total_days = attendances.count()
-        late_count = attendances.filter(status='late').count()
-        on_time_count = attendances.filter(status='on_time').count()
+        calculated_statuses = [att.calculated_status for att in attendances]
+        late_count = calculated_statuses.count('late')
+        on_time_count = calculated_statuses.count('on_time')
 
         return Response({
             "employee_id": employee.emp_id,
@@ -1430,7 +1475,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         employee = self.get_object()
 
         if request.method == 'GET':
-            active = employee.get_active_shift_entry()
+            active = employee.get_shift_for_date(timezone.now().date())
             if active:
                 serializer = EmployeeShiftHistorySerializer(active)
                 return Response(serializer.data)
@@ -1461,25 +1506,42 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        # Close current active shift
-        current_active = employee.get_active_shift_entry()
-        if current_active:
-            current_active.close(from_date)
+        # End the dated assignment effective immediately before this one.
+        previous_entry = employee.get_shift_for_date(from_date - timedelta(days=1))
+        if previous_entry and previous_entry.from_date < from_date:
+            previous_entry.to_date = from_date - timedelta(days=1)
+            previous_entry.save(update_fields=['to_date'])
 
-        # Create new shift assignment
-        history_entry = EmployeeShiftHistory.objects.create(
-            employee=employee,
-            shift=shift,
-            from_date=from_date,
-            to_date=None,
-            salary=employee.salary,
-            shift_start_time=shift.start_time,
-            shift_end_time=shift.end_time,
-        )
+        next_entry = EmployeeShiftHistory.objects.filter(
+            employee=employee, from_date__gt=from_date
+        ).order_by('from_date').first()
+
+        history_entry = EmployeeShiftHistory.objects.filter(
+            employee=employee, from_date=from_date
+        ).first()
+        if history_entry:
+            history_entry.shift = shift
+            history_entry.to_date = (next_entry.from_date - timedelta(days=1)) if next_entry else None
+            history_entry.salary = employee.salary
+            history_entry.shift_start_time = shift.start_time
+            history_entry.shift_end_time = shift.end_time
+            history_entry.save()
+        else:
+            # Create a period ending before the next already-scheduled shift.
+            history_entry = EmployeeShiftHistory.objects.create(
+                employee=employee,
+                shift=shift,
+                from_date=from_date,
+                to_date=(next_entry.from_date - timedelta(days=1)) if next_entry else None,
+                salary=employee.salary,
+                shift_start_time=shift.start_time,
+                shift_end_time=shift.end_time,
+            )
 
         # Update employee's current_shift
-        employee.current_shift = shift
-        employee.save(update_fields=['current_shift'])
+        if from_date <= timezone.now().date():
+            employee.current_shift = shift
+            employee.save(update_fields=['current_shift'])
 
         log_activity(
             request=request,
@@ -1592,6 +1654,9 @@ class AttendanceViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
 
+    def get_queryset(self):
+        return attendance_queryset_with_related(super().get_queryset())
+
     def perform_create(self, serializer):
         att = serializer.save()
         emp_name = att.employee.name if att.employee else 'Unknown'
@@ -1684,7 +1749,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 first_att = att_list[0]
                 last_att = att_list[-1]
                 day_total_hours = round(sum(a.total_hours for a in att_list), 2)
-                is_late_val = any(a.status == 'late' for a in att_list)
+                is_late_val = any(a.calculated_status == 'late' for a in att_list)
                 status_val = 'late' if is_late_val else 'on_time'
 
                 present_results.append({
@@ -1694,7 +1759,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                     "date": report_date.isoformat(),
                     "check_in": first_att.check_in.strftime('%I:%M:%S %p') if first_att.check_in else None,
                     "check_out": last_att.check_out.strftime('%I:%M:%S %p') if last_att.check_out else None,
-                    "message_late": first_att.message_late,
+                    "message_late": first_att.calculated_late_message,
                     "status": status_val,
                     "total_hours": format_hours_display(day_total_hours),
                     "total_hours_value": day_total_hours,
@@ -1735,7 +1800,9 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             present_count = attendances.values('employee').distinct().count()
             absent_count = len(absent_entries)
             inactive_count = len(inactive_entries)
-            late_count = attendances.filter(status='late').values('employee').distinct().count()
+            late_count = len({
+                att.employee_id for att in attendances if att.calculated_status == 'late'
+            })
             on_time_count = max(0, present_count - late_count)
             total_hours = round(sum(att.total_hours for att in attendances), 2)
 
@@ -2119,7 +2186,9 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             except ValueError:
                 return Response({"error": "Invalid date format. Use YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
 
-        attendances = Attendance.objects.filter(date=report_date).order_by('employee__emp_id', 'check_in')
+        attendances = attendance_queryset_with_related(
+            Attendance.objects.filter(date=report_date).order_by('employee__emp_id', 'check_in')
+        )
         total_active_employees = Employee.objects.filter(status='active').count()
 
         # Group attendances by employee so each present employee appears once with first IN, last OUT, and summed hours
@@ -2132,7 +2201,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             first_att = att_list[0]
             last_att = att_list[-1]
             day_total_hours = round(sum(a.total_hours for a in att_list), 2)
-            is_late_val = any(a.status == 'late' for a in att_list)
+            is_late_val = any(a.calculated_status == 'late' for a in att_list)
             status_val = 'late' if is_late_val else 'on_time'
 
             attendance_details.append({
@@ -2142,7 +2211,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 "date": report_date.isoformat(),
                 "check_in": first_att.check_in.strftime('%I:%M:%S %p') if first_att.check_in else None,
                 "check_out": last_att.check_out.strftime('%I:%M:%S %p') if last_att.check_out else None,
-                "message_late": first_att.message_late,
+                "message_late": first_att.calculated_late_message,
                 "status": status_val,
                 "total_hours": format_hours_display(day_total_hours),
                 "total_hours_value": day_total_hours,
@@ -2284,10 +2353,10 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         start_date = today - timedelta(days=today.weekday())
         end_date = start_date + timedelta(days=6)
 
-        attendances = Attendance.objects.filter(
+        attendances = attendance_queryset_with_related(Attendance.objects.filter(
             date__range=[start_date, end_date],
             employee__status='active'
-        )
+        ))
 
         # Optional employee filter by emp_id
         emp_param = request.query_params.get('employee')
@@ -2304,7 +2373,10 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         
         # Count unique employee-day combinations
         total_working_records = attendances.values('employee', 'date').distinct().count()
-        late_arrivals = attendances.filter(status='late').values('employee', 'date').distinct().count()
+        late_arrivals = len({
+            (att.employee_id, att.date) for att in attendances
+            if att.calculated_status == 'late'
+        })
         active_employees_count = Employee.objects.filter(status='active').count()
 
         return Response({
@@ -2333,7 +2405,9 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             end_date = date(year, month + 1, 1) - timedelta(days=1)
 
 
-        attendances = Attendance.objects.filter(date__range=[start_date, end_date])
+        attendances = attendance_queryset_with_related(
+            Attendance.objects.filter(date__range=[start_date, end_date])
+        )
 
         # Optional employee filter by emp_id
         emp_param = request.query_params.get('employee')
@@ -2351,7 +2425,10 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         # FIX: Count unique employee-day instances (Working Days)
         unique_working_days = attendances.values('employee', 'date').distinct().count()
         unique_employees = attendances.values('employee').distinct().count()
-        late_arrivals = attendances.filter(status='late').values('employee', 'date').distinct().count()
+        late_arrivals = len({
+            (att.employee_id, att.date) for att in attendances
+            if att.calculated_status == 'late'
+        })
 
         return Response({
             "employee_id": employee_obj.emp_id if employee_obj else None,
@@ -2763,7 +2840,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             "emp_id": employee.emp_id,
             "employee_name": employee.name,
             "profile_img": f"http://{settings.SERVER_IP}:{settings.SERVER_PORT}{employee.profile_img.url}" if employee.profile_img else None,
-            "shift_type": employee.current_shift.name if employee.current_shift else "N/A",
+            "shift_type": employee.get_current_shift().name if employee.get_current_shift() else "N/A",
             "timestamp": now.strftime('%I:%M %p'), 
         }
         
@@ -3774,9 +3851,9 @@ class ComprehensiveReportView(APIView):
         if not employees_qs.exists():
             return Response({"error": "No active employees found"}, status=status.HTTP_404_NOT_FOUND)
 
-        attendances = Attendance.objects.filter(
+        attendances = attendance_queryset_with_related(Attendance.objects.filter(
             date__range=[start_date, end_date], employee__in=employees_qs
-        ).select_related('employee')
+        ))
 
         overtimes = Overtime.objects.filter(
             date__range=[start_date, end_date], employee__in=employees_qs, status='approved'
@@ -3816,9 +3893,11 @@ class ComprehensiveReportView(APIView):
         for emp in employees_qs:
             shift_dict = None
             working_hours_display = "No Shift Assigned"
-            if emp.current_shift:
-                st = emp.current_shift.start_time
-                et = emp.current_shift.end_time
+            current_shift = emp.get_current_shift()
+            current_shift_entry = emp.get_shift_for_date(timezone.now().date())
+            if current_shift:
+                st = (current_shift_entry.shift_start_time or current_shift.start_time) if current_shift_entry else current_shift.start_time
+                et = (current_shift_entry.shift_end_time or current_shift.end_time) if current_shift_entry else current_shift.end_time
                 st_str = st.strftime('%I:%M %p') if st else ''
                 et_str = et.strftime('%I:%M %p') if et else ''
                 
@@ -3832,11 +3911,11 @@ class ComprehensiveReportView(APIView):
                 elif st_str and et_str:
                     working_hours_display = f"{st_str} - {et_str}"
                 else:
-                    working_hours_display = emp.current_shift.name
+                    working_hours_display = current_shift.name
                 
                 shift_dict = {
-                    'id': emp.current_shift.id,
-                    'name': emp.current_shift.name,
+                    'id': current_shift.id,
+                    'name': current_shift.name,
                     'start_time': st_str,
                     'end_time': et_str,
                     'working_hours': working_hours_display,
@@ -3902,7 +3981,7 @@ class ComprehensiveReportView(APIView):
                     last_att = att_list[-1]
                     in_time = first_att.check_in.time() if first_att.check_in else None
                     out_time = last_att.check_out.time() if last_att.check_out else None
-                    is_late_day = any(a.status == 'late' for a in att_list)
+                    is_late_day = any(a.calculated_status == 'late' for a in att_list)
                     status_val = 'late' if is_late_day else 'on_time'
 
                     for a in att_list:
@@ -3916,7 +3995,7 @@ class ComprehensiveReportView(APIView):
                             'check_out': s_out,
                             'total_hours': s_hrs,
                             'total_hours_display': s_disp,
-                            'status': a.status,
+                            'status': a.calculated_status,
                             'is_late': a.is_late,
                             'text': f"{s_in} - {s_out} ({s_disp})"
                         })
