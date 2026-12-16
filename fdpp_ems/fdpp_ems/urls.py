@@ -28,6 +28,12 @@ def serve_media_files(request, file_path):
     content_type, _ = mimetypes.guess_type(full_path)
     resp = FileResponse(open(full_path, 'rb'), content_type=content_type or 'application/octet-stream')
     resp['Content-Length'] = os.path.getsize(full_path)
+    # Media may be displayed by the UI hosted on a different port/origin.
+    origin = request.headers.get('Origin')
+    if origin:
+        resp['Access-Control-Allow-Origin'] = origin
+        resp['Vary'] = 'Origin'
+    resp['Cross-Origin-Resource-Policy'] = 'cross-origin'
     return resp
 
 
