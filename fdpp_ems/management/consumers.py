@@ -149,7 +149,15 @@ class BiometricConsumer(AsyncWebsocketConsumer):
             attendance_info = {
                 "emp_id": employee.emp_id,
                 "employee_name": employee.name,
-                "profile_img": f"http://{settings.SERVER_IP}:{settings.SERVER_PORT}{employee.profile_img.url}" if employee.profile_img else None,
+                "gender": employee.gender,
+                "age": employee.calculated_age,
+                "email": employee.email,
+                "education": employee.education,
+                "show_pic": bool(employee.show_pic and employee.display_img),
+                "display_img": (
+                    f"http://{settings.SERVER_IP}:{settings.SERVER_PORT}{employee.display_img.url}"
+                    if employee.show_pic and employee.display_img else None
+                ),
                 "shift_type": shift_name,
                 "timestamp": now.strftime('%I:%M %p'), 
             }

@@ -1,8 +1,9 @@
 from rest_framework import serializers
 from django.contrib.auth.models import User
 from django.utils import timezone
+from django.urls import reverse
 from .models import (
-    Employee, Attendance, PaidLeave, Shift, UserAccessLevel,
+    Employee, EmployeeDocument, Attendance, PaidLeave, Shift, UserAccessLevel,
     UserProfile, EmployeeShiftHistory, Holiday, Overtime, Salary,
     ActivityLog,
     get_overtime_max_allowed, get_employee_shift_times,
@@ -68,6 +69,11 @@ class UserSerializer(serializers.ModelSerializer):
 class RegisterSerializer(serializers.Serializer):
     username = serializers.CharField(max_length=150, required=True)
     email = serializers.EmailField(required=False, allow_null=True, allow_blank=True)
+    gender = serializers.ChoiceField(choices=['male', 'female', 'other'], required=False, allow_null=True)
+    dob = serializers.DateField(required=False, allow_null=True)
+    education = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    show_pic = serializers.BooleanField(required=False, default=False)
+    use_same_photo = serializers.BooleanField(required=False, default=False)
     password = serializers.CharField(write_only=True, min_length=8)
     first_name = serializers.CharField(max_length=150, required=False, allow_null=True, allow_blank=True)
     last_name = serializers.CharField(max_length=150, required=False, allow_null=True, allow_blank=True)
@@ -86,7 +92,19 @@ class RegisterSerializer(serializers.Serializer):
     )
     weekly_off_day = serializers.IntegerField(required=False, allow_null=True)
 
-    profile_img = serializers.ImageField(required=False, allow_null=True)
+    profile_img = serializers.ImageField(required=True, allow_null=False)
+    display_img = serializers.ImageField(required=False, allow_null=False)
+
+    def validate(self, attrs):
+        use_same_photo = attrs.get('use_same_photo', False)
+        profile_img = attrs.get('profile_img')
+        display_img = attrs.get('display_img')
+        if use_same_photo:
+            # One uploaded profile image supplies both required photo roles.
+            attrs['display_img'] = profile_img
+        elif not display_img:
+            raise serializers.ValidationError({'display_img': 'Attendance photo is required.'})
+        return attrs
 
     def validate_username(self, value):
         if not value or not str(value).strip():
@@ -100,6 +118,11 @@ class RegisterSerializer(serializers.Serializer):
             return ""
         if User.objects.filter(email=value).exists():
             raise serializers.ValidationError("Email already exists.")
+        return value
+
+    def validate_dob(self, value):
+        if value and value > timezone.now().date():
+            raise serializers.ValidationError('Date of birth cannot be in the future.')
         return value
 
     def validate_CNIC(self, value):
@@ -125,6 +148,12 @@ class RegisterSerializer(serializers.Serializer):
             user=user,
             name=validated_data.get('first_name') or user.username,
             designation=validated_data.get('designation'),
+            email=validated_data.get('email') or '',
+            gender=validated_data.get('gender'),
+            dob=validated_data.get('dob'),
+            education=validated_data.get('education'),
+            show_pic=validated_data.get('show_pic', False),
+            use_same_photo=validated_data.get('use_same_photo', False),
             phone=validated_data.get('phone'),
             CNIC=validated_data.get('CNIC'),
             address=validated_data.get('address'),
@@ -134,7 +163,8 @@ class RegisterSerializer(serializers.Serializer):
             r_address=validated_data.get('r_address'),
             current_shift=validated_data.get('current_shift'),
             weekly_off_day=validated_data.get('weekly_off_day'),
-            profile_img=profile_img
+            profile_img=profile_img,
+            display_img=validated_data.get('display_img'),
         )
 
         relatives_inputs = validated_data.get('relatives') or []
@@ -174,6 +204,7 @@ class UserAccessLevelSerializer(serializers.ModelSerializer):
     last_name = serializers.CharField(source='user.last_name', required=False, allow_null=True, allow_blank=True)
     password = serializers.CharField(write_only=True, required=False, allow_null=True, allow_blank=True, min_length=8)
     profile_img = serializers.SerializerMethodField()
+    can_approve_late = serializers.BooleanField(required=False)
 
     address = serializers.CharField(required=False, allow_null=True, allow_blank=True, write_only=True)
     r_address = serializers.CharField(required=False, allow_null=True, allow_blank=True, write_only=True)
@@ -189,7 +220,7 @@ class UserAccessLevelSerializer(serializers.ModelSerializer):
         model = UserAccessLevel
         fields = [
             'id', 'user', 'username', 'email', 'first_name', 'last_name', 'password',
-            'profile_img', 'role', 'address', 'r_address', 'r_phone', 'relative',
+            'profile_img', 'role', 'can_approve_late', 'address', 'r_address', 'r_phone', 'relative',
             'phone', 'CNIC', 'designation', 'start_time', 'end_time',
             'created_at', 'updated_at'
         ]
@@ -357,11 +388,65 @@ class EmployeeShiftHistorySerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'employee', 'salary', 'shift_start_time', 'shift_end_time']
 
 
+class EmployeeDocumentFileField(serializers.FileField):
+    def to_representation(self, value):
+        # The serializer replaces this with an authenticated download URL.
+        return None
+
+
+class EmployeeDocumentSerializer(serializers.ModelSerializer):
+    file = EmployeeDocumentFileField()
+    file_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = EmployeeDocument
+        fields = [
+            'id', 'doc_type', 'custom_type', 'doc_number', 'expiry_date',
+            'file', 'file_name', 'uploaded_at',
+        ]
+        read_only_fields = ['id', 'uploaded_at']
+
+    def validate_file(self, uploaded_file):
+        if uploaded_file.size > 10 * 1024 * 1024:
+            raise serializers.ValidationError('Document files must be 10 MB or smaller.')
+        return uploaded_file
+
+    def validate(self, attrs):
+        doc_type = attrs.get('doc_type', getattr(self.instance, 'doc_type', None))
+        custom_type = attrs.get('custom_type', getattr(self.instance, 'custom_type', ''))
+        if doc_type == 'other' and not str(custom_type or '').strip():
+            raise serializers.ValidationError({'custom_type': 'This field is required when doc_type is other.'})
+        return attrs
+
+    def get_file_name(self, obj):
+        return obj.file.name.rsplit('/', 1)[-1] if obj.file else None
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get('request')
+        download_path = f'/api/employees/{instance.employee.emp_id}/documents/{instance.pk}/download/'
+        data['file'] = request.build_absolute_uri(download_path) if request else download_path
+        return data
+
+    def update(self, instance, validated_data):
+        old_file = instance.file
+        replacement = validated_data.get('file')
+        instance = super().update(instance, validated_data)
+        if replacement and old_file and old_file.name != instance.file.name:
+            old_file.delete(save=False)
+        return instance
+
+
 class EmployeeSerializer(serializers.ModelSerializer):
     total_hours_today = serializers.ReadOnlyField()
     username = serializers.CharField(source='user.username', required=False, allow_null=True, allow_blank=True)
-    email = serializers.CharField(source='user.email', required=False, allow_null=True, allow_blank=True)
-    profile_img = serializers.ImageField(required=False, allow_null=True)
+    age = serializers.SerializerMethodField()
+    dob = serializers.DateField(required=False, allow_null=True)
+    gender = serializers.ChoiceField(choices=['male', 'female', 'other'], required=False, allow_null=True)
+    profile_img = serializers.ImageField(required=True, allow_null=False)
+    display_img = serializers.ImageField(required=False, allow_null=False)
+    use_same_photo = serializers.BooleanField(required=False, default=False)
+    documents = EmployeeDocumentSerializer(many=True, read_only=True)
     designation = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     referance = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     current_shift_detail = ShiftSerializer(source='current_shift', read_only=True)
@@ -396,12 +481,58 @@ class EmployeeSerializer(serializers.ModelSerializer):
         model = Employee
         fields = [
             'id', 'emp_id', 'username', 'email', 'name', 'designation', 'profile_img',
+            'show_pic', 'gender', 'dob', 'age',
+            'education', 'display_img', 'use_same_photo', 'documents',
             'salary', 'hourly_rate', 'current_shift', 'current_shift_detail',
             'weekly_off_day',
             'address', 'phone', 'CNIC', 'relative', 'r_phone', 'r_address',
             'status', 'date_joined', 'last_modified', 'total_hours_today', 'referance', 'relatives'
         ]
         read_only_fields = ['emp_id', 'last_modified']
+
+    def validate(self, attrs):
+        instance = self.instance
+        is_create = instance is None
+        use_same_photo = attrs.get(
+            'use_same_photo', instance.use_same_photo if instance else False
+        )
+        profile_img = attrs.get('profile_img', instance.profile_img if instance else None)
+        display_img = attrs.get('display_img', instance.display_img if instance else None)
+        photo_fields_touched = any(
+            field in attrs for field in ('profile_img', 'display_img', 'use_same_photo')
+        )
+
+        if use_same_photo:
+            if not profile_img:
+                raise serializers.ValidationError({'profile_img': 'Profile photo is required when use_same_photo is true.'})
+            # The same photo is represented in both required model fields.
+            # Reuse a committed path when synchronizing an existing record.
+            attrs['display_img'] = (
+                profile_img.name if getattr(profile_img, '_committed', False)
+                else profile_img
+            )
+        elif is_create and not display_img:
+            raise serializers.ValidationError({
+                'display_img': 'Attendance photo is required.'
+            })
+        elif photo_fields_touched and not display_img:
+            raise serializers.ValidationError({
+                'display_img': 'Attendance photo is required.'
+            })
+
+        if attrs.get('show_pic', instance.show_pic if instance else False) and not (
+            attrs.get('display_img', display_img)
+        ):
+            attrs['show_pic'] = False
+        return attrs
+
+    def validate_dob(self, value):
+        if value and value > timezone.now().date():
+            raise serializers.ValidationError('Date of birth cannot be in the future.')
+        return value
+
+    def get_age(self, obj):
+        return obj.calculated_age
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -446,8 +577,12 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 user.email = new_email
             user.save()
 
+        employee_email = validated_data.get('email')
         relatives = validated_data.pop('relatives', None)
         instance = super().update(instance, validated_data)
+        if employee_email is not None and instance.user and instance.user.email != employee_email:
+            instance.user.email = employee_email
+            instance.user.save(update_fields=['email'])
         if relatives is not None:
             relatives = [r for r in relatives if r is not None]
             instance.relatives.set(relatives)
@@ -459,6 +594,15 @@ class AttendanceSerializer(serializers.ModelSerializer):
     total_hours_value = serializers.SerializerMethodField()
     is_late = serializers.ReadOnlyField()
     employee_name = serializers.CharField(source='employee.name', read_only=True)
+    show_pic = serializers.SerializerMethodField()
+    gender = serializers.CharField(source='employee.gender', read_only=True)
+    age = serializers.SerializerMethodField()
+    email = serializers.EmailField(source='employee.email', read_only=True)
+    education = serializers.CharField(source='employee.education', read_only=True)
+    display_img = serializers.SerializerMethodField()
+    late_approved_by_username = serializers.CharField(
+        source='late_approved_by.username', read_only=True, allow_null=True
+    )
     check_in_time = serializers.TimeField(write_only=True, input_formats=['%I:%M:%S %p', '%I:%M %p', '%H:%M:%S', '%H:%M'])
     check_out_time = serializers.TimeField(write_only=True, input_formats=['%I:%M:%S %p', '%I:%M %p', '%H:%M:%S', '%H:%M'], required=False, allow_null=True)
     check_in = serializers.SerializerMethodField(read_only=True)
@@ -468,10 +612,15 @@ class AttendanceSerializer(serializers.ModelSerializer):
         model = Attendance
         fields = [
             'id', 'employee', 'employee_name', 'date', 'check_in', 'check_out',
+            'show_pic', 'display_img', 'gender', 'age', 'email', 'education',
             'check_in_time', 'check_out_time', 'message_late', 'status', 'total_hours', 'is_late',
+            'late_approved', 'late_approved_by', 'late_approved_by_username', 'late_approved_at',
             'total_hours_value', 'created_at', 'updated_at'
         ]
-        read_only_fields = ['created_at', 'updated_at', 'check_in', 'check_out']
+        read_only_fields = [
+            'created_at', 'updated_at', 'check_in', 'check_out', 'status',
+            'late_approved', 'late_approved_by', 'late_approved_at',
+        ]
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -489,6 +638,20 @@ class AttendanceSerializer(serializers.ModelSerializer):
         if obj.check_in:
             return obj.check_in.strftime('%I:%M:%S %p')
         return None
+
+    def get_show_pic(self, obj):
+        return bool(obj.employee.show_pic and obj.employee.display_img)
+
+    def get_age(self, obj):
+        return obj.employee.calculated_age
+
+    def get_display_img(self, obj):
+        employee = obj.employee
+        if not employee.show_pic or not employee.display_img:
+            return None
+        image_url = employee.display_img.url
+        request = self.context.get('request')
+        return request.build_absolute_uri(image_url) if request else image_url
 
     def get_check_out(self, obj):
         if obj.check_out:
@@ -544,7 +707,11 @@ class AttendanceSerializer(serializers.ModelSerializer):
         check_out_time = validated_data.pop('check_out_time', None)
         date = validated_data.get('date', instance.date)
 
-        if check_in_time:
+        if check_in_time is not None or date != instance.date:
+            instance.late_approved = False
+            instance.late_approved_by = None
+            instance.late_approved_at = None
+        if check_in_time is not None:
             validated_data['check_in'] = datetime.combine(date, check_in_time)
         if check_out_time:
             validated_data['check_out'] = datetime.combine(date, check_out_time)

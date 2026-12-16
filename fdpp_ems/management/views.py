@@ -9,14 +9,14 @@ from rest_framework.pagination import PageNumberPagination
 from django_filters import rest_framework as filters
 from django.contrib.auth.models import User
 from .models import (
-    Employee, Attendance, PaidLeave, Shift, UserAccessLevel,
+    Employee, EmployeeDocument, Attendance, PaidLeave, Shift, UserAccessLevel,
     InactiveAttendanceAttempt, EmployeeShiftHistory, Holiday, Overtime,
     Salary, get_employee_shift_times, get_overtime_max_allowed,
     get_salary_for_date, get_duty_date_for_check_in,
     ActivityLog, log_activity
 )
 from .serializers import (
-    EmployeeSerializer, AttendanceSerializer, PaidLeaveSerializer, 
+    EmployeeSerializer, EmployeeDocumentSerializer, AttendanceSerializer, PaidLeaveSerializer,
     ShiftSerializer, UserAccessLevelSerializer,
     CreateAdminManagerSerializer, RegisterSerializer,
     ChangePasswordSerializer, AdminSetPasswordSerializer,
@@ -33,7 +33,7 @@ from fdpp_ems import settings
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from io import BytesIO
-from django.http import HttpResponse
+from django.http import FileResponse, HttpResponse
 import logging
 import threading
 import time as pytime
@@ -48,7 +48,7 @@ except Exception:
 def attendance_queryset_with_related(queryset):
     """Load employee shift history and approved overtime in batched queries."""
     return queryset.select_related(
-        'employee', 'employee__current_shift'
+        'employee', 'employee__current_shift', 'late_approved_by'
     ).prefetch_related(
         Prefetch(
             'employee__shift_history',
@@ -103,6 +103,62 @@ def is_admin(user):
         return False
 
 
+def can_approve_late(user):
+    """Admins and explicitly authorized users may approve late arrivals."""
+    if is_admin(user):
+        return True
+    try:
+        return bool(user.access_level.can_approve_late)
+    except (AttributeError, UserAccessLevel.DoesNotExist):
+        return False
+
+
+def attendance_status_for_sessions(attendances):
+    """Resolve a day status while retaining approved lateness as a distinct state."""
+    late_statuses = [
+        attendance.calculated_status for attendance in attendances
+        if attendance.calculated_status in ('late', 'late_approved')
+    ]
+    if not late_statuses:
+        return 'on_time'
+    return 'late' if 'late' in late_statuses else 'late_approved'
+
+
+def scheduled_shift_hours(employee, target_date):
+    """Return shift duration for the employee's assignment on a specific date."""
+    start_time, end_time = get_employee_shift_times(employee, target_date)
+    if not start_time or not end_time:
+        return 0.0
+    start_dt = datetime.combine(target_date, start_time)
+    end_dt = datetime.combine(target_date, end_time)
+    if end_dt <= start_dt:
+        end_dt += timedelta(days=1)
+    return (end_dt - start_dt).total_seconds() / 3600
+
+
+def approved_lateness_credit_hours(attendance):
+    """Get only the scheduled time missed at a check-in that was approved late."""
+    if not attendance.late_approved or not attendance.check_in or not attendance.check_out:
+        return 0.0
+    start_time, _ = get_employee_shift_times(attendance.employee, attendance.date)
+    if not start_time or not attendance.is_late:
+        return 0.0
+    shift_start = datetime.combine(attendance.date, start_time)
+    if attendance.check_in.tzinfo is not None and timezone.is_aware(attendance.check_in):
+        shift_start = timezone.make_aware(shift_start, attendance.check_in.tzinfo)
+    return max(0.0, (attendance.check_in - shift_start).total_seconds() / 3600)
+
+
+def late_approval_fields(attendance):
+    approver = attendance.late_approved_by
+    return {
+        'late_approved': attendance.late_approved,
+        'late_approved_by': approver.pk if approver else None,
+        'late_approved_by_username': approver.username if approver else None,
+        'late_approved_at': attendance.late_approved_at,
+    }
+
+
 WEEKDAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 
 
@@ -113,6 +169,90 @@ def format_hours_display(hours_value):
     total_minutes = max(0, int(round(float(hours_value) * 60)))
     hours, minutes = divmod(total_minutes, 60)
     return f'{hours}h {minutes}m'
+
+
+def activity_value(value):
+    """Convert a model value to a safe JSON value for activity log details."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if hasattr(value, '_meta'):
+        return {'id': value.pk, 'label': str(value)}
+    if hasattr(value, 'all') and callable(value.all):
+        return [activity_value(item) for item in value.all()]
+    if isinstance(value, dict):
+        return {str(key): activity_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [activity_value(item) for item in value]
+    if hasattr(value, 'name'):
+        return value.name
+    return str(value)
+
+
+def activity_changes(instance, updated_values):
+    """Build per-field old/new values from pre-save validated serializer data."""
+    changes = {}
+    for field_name, new_value in updated_values.items():
+        if field_name.lower() in {'password', 'old_password', 'new_password'}:
+            continue
+
+        if field_name == 'user' and isinstance(new_value, dict):
+            related_user = getattr(instance, 'user', None)
+            for related_name, related_new in new_value.items():
+                if related_name.lower() in {'password', 'old_password', 'new_password'}:
+                    continue
+                old_value = getattr(related_user, related_name, None)
+                old_serialized = activity_value(old_value)
+                new_serialized = activity_value(related_new)
+                if old_serialized != new_serialized:
+                    changes[f'user.{related_name}'] = {
+                        'old': old_serialized,
+                        'new': new_serialized,
+                    }
+            continue
+
+        if field_name == 'check_in_time' and hasattr(instance, 'check_in'):
+            old_value = instance.check_in.time() if instance.check_in else None
+        elif field_name == 'check_out_time' and hasattr(instance, 'check_out'):
+            old_value = instance.check_out.time() if instance.check_out else None
+        else:
+            old_value = getattr(instance, field_name, None)
+        had_null_relative = (
+            field_name == 'relatives'
+            and isinstance(new_value, (list, tuple, set))
+            and any(related is None for related in new_value)
+        )
+        if field_name == 'relatives' and isinstance(new_value, (list, tuple, set)):
+            new_value = [related for related in new_value if related is not None]
+        old_serialized = activity_value(old_value)
+        new_serialized = activity_value(new_value)
+        if old_serialized != new_serialized or had_null_relative:
+            changes[field_name] = {
+                'old': old_serialized,
+                'new': new_serialized,
+            }
+    return changes
+
+
+def employee_picture_fields(employee, request=None):
+    """Expose an employee photo to attendance UIs only when enabled."""
+    image_url = None
+    show_pic = bool(employee.show_pic and employee.display_img)
+    if show_pic:
+        image_url = employee.display_img.url
+        if request is not None:
+            image_url = request.build_absolute_uri(image_url)
+    return {
+        'show_pic': show_pic,
+        'display_img': image_url,
+        'gender': employee.gender,
+        'age': employee.calculated_age,
+        'email': employee.email,
+        'education': employee.education,
+    }
 
 
 def parse_date_range_params(request):
@@ -190,6 +330,7 @@ def build_employee_detailed_logs(employee, start_date, end_date):
     daily_logs = []
     curr = start_date
     total_worked_hours = 0.0
+    estimated_pay_hours = 0.0
     total_sessions_count = 0
     days_present = 0
     days_absent = 0
@@ -228,10 +369,16 @@ def build_employee_detailed_logs(employee, start_date, end_date):
             day_hours = round(sum(a.total_hours for a in day_atts), 2)
             total_worked_hours += day_hours
 
-            is_late_day = any(a.calculated_status == 'late' for a in day_atts)
+            status_val = attendance_status_for_sessions(day_atts)
+            is_late_day = status_val in ('late', 'late_approved')
             if is_late_day:
                 late_arrivals_count += 1
-            status_val = 'late' if is_late_day else 'on_time'
+            scheduled_hours = scheduled_shift_hours(employee, curr)
+            lateness_credit = sum(approved_lateness_credit_hours(a) for a in day_atts)
+            payable_hours = day_hours + min(
+                lateness_credit, max(0.0, scheduled_hours - day_hours)
+            )
+            estimated_pay_hours += payable_hours
 
             for a in day_atts:
                 sessions_data.append({
@@ -245,6 +392,7 @@ def build_employee_detailed_logs(employee, start_date, end_date):
                     "status": a.calculated_status,
                     "message_late": a.calculated_late_message,
                     "is_late": a.is_late,
+                    **late_approval_fields(a),
                 })
 
             daily_logs.append({
@@ -339,7 +487,7 @@ def build_employee_detailed_logs(employee, start_date, end_date):
 
     total_worked_hours = round(total_worked_hours, 2)
     hourly_rate = float(employee.hourly_rate or 0)
-    estimated_pay = round(total_worked_hours * hourly_rate, 2)
+    estimated_pay = round(estimated_pay_hours * hourly_rate, 2)
 
     return {
         "employee": {
@@ -347,6 +495,10 @@ def build_employee_detailed_logs(employee, start_date, end_date):
             "emp_id": employee.emp_id,
             "name": employee.name,
             "designation": employee.designation,
+            "gender": employee.gender,
+            "age": employee.calculated_age,
+            "email": employee.email,
+            **employee_picture_fields(employee),
             "status": employee.status,
             "current_shift": shift_info,
             "weekly_off_day": employee.weekly_off_day,
@@ -413,6 +565,7 @@ def build_absent_entries(report_date, request=None):
                     "id": None,
                     "employee": employee.emp_id,
                     "employee_name": employee.name,
+                    **employee_picture_fields(employee, request),
                     "date": report_date,
                     "check_in": None,
                     "check_out": None,
@@ -440,6 +593,7 @@ def build_absent_entries(report_date, request=None):
                 "id": None,
                 "employee": employee.emp_id,
                 "employee_name": employee.name,
+                **employee_picture_fields(employee, request),
                 "date": report_date,
                 "check_in": None,
                 "check_out": None,
@@ -459,6 +613,12 @@ class IsAdmin(IsAuthenticated):
     """Permission class for admin access"""
     def has_permission(self, request, view):
         return super().has_permission(request, view) and is_admin(request.user)
+
+
+class CanApproveLate(IsAuthenticated):
+    """Permission for users explicitly allowed to approve late arrivals."""
+    def has_permission(self, request, view):
+        return super().has_permission(request, view) and can_approve_late(request.user)
 
 # Authentication ViewSet
 class AuthViewSet(viewsets.ViewSet):
@@ -498,12 +658,23 @@ class AuthViewSet(viewsets.ViewSet):
                     "emp_id": employee.emp_id,
                     "name": employee.name,
                     "designation": employee.designation,
+                    "gender": employee.gender,
+                    "dob": employee.dob,
+                    "age": employee.calculated_age,
+                    "email": employee.email,
+                    "education": employee.education,
+                    "show_pic": bool(employee.show_pic and employee.display_img),
+                    "use_same_photo": employee.use_same_photo,
                     "phone": employee.phone,
                     "CNIC": employee.CNIC,
                     "shift_type": employee.get_current_shift().name if employee.get_current_shift() else None,
                     "current_shift": employee.get_current_shift().id if employee.get_current_shift() else None,
                     "current_shift_name": employee.get_current_shift().name if employee.get_current_shift() else None,
-                    "profile_img": f"http://{settings.SERVER_IP}:{settings.SERVER_PORT}{employee.profile_img.url}" if employee.profile_img else None
+                    "profile_img": f"http://{settings.SERVER_IP}:{settings.SERVER_PORT}{employee.profile_img.url}" if employee.profile_img else None,
+                    "display_img": (
+                        f"http://{settings.SERVER_IP}:{settings.SERVER_PORT}{employee.display_img.url}"
+                        if employee.show_pic and employee.display_img else None
+                    ),
                 }
             }, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -791,9 +962,16 @@ class UserAccessLevelViewSet(viewsets.ModelViewSet):
             details={'username': username, 'role': instance.role}
         )
 
+    def perform_update(self, serializer):
+        self._activity_update_changes = activity_changes(
+            serializer.instance, serializer.validated_data
+        )
+        serializer.save()
+
     def update(self, request, *args, **kwargs):
         instance = self.get_object()
         old_role = instance.role
+        self._activity_update_changes = {}
         kwargs['partial'] = True
         response = super().update(request, *args, **kwargs)
         if response.status_code < 400:
@@ -811,7 +989,12 @@ class UserAccessLevelViewSet(viewsets.ModelViewSet):
                 target_model='UserAccessLevel',
                 target_id=instance.id,
                 target_name=username,
-                details={'old_role': old_role, 'new_role': instance.role, 'username': username}
+                details={
+                    'old_role': old_role,
+                    'new_role': instance.role,
+                    'username': username,
+                    'changes': self._activity_update_changes,
+                }
             )
         return response
 
@@ -894,7 +1077,11 @@ class AttendanceFilter(filters.FilterSet):
         # on its attendance date, so filter against that same live value.
         matching_ids = [
             attendance.pk for attendance in queryset
-            if attendance.calculated_status == value
+            if (
+                attendance.calculated_status in ('late', 'late_approved')
+                if value in ('late', 'is_late')
+                else attendance.calculated_status == value
+            )
         ]
         return queryset.filter(pk__in=matching_ids)
 
@@ -907,7 +1094,19 @@ class EmployeeFilter(filters.FilterSet):
     class Meta:
         model = Employee
         fields = ['employee_id', 'employee_name', 'status', 'current_shift']
-class EmployeePagination(PageNumberPagination):
+class PageNumberCompatPagination(PageNumberPagination):
+    """Accept page_number while retaining DRF's existing page parameter."""
+    page_query_param = 'page_number'
+
+    def paginate_queryset(self, queryset, request, view=None):
+        if 'page_number' not in request.query_params and 'page' in request.query_params:
+            self.page_query_param = 'page'
+        else:
+            self.page_query_param = 'page_number'
+        return super().paginate_queryset(queryset, request, view=view)
+
+
+class EmployeePagination(PageNumberCompatPagination):
     page_size = 20
     page_size_query_param = 'page_size'
     max_page_size = 100
@@ -925,7 +1124,11 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             Prefetch(
                 'shift_history',
                 queryset=EmployeeShiftHistory.objects.select_related('shift').order_by('-from_date'),
-            )
+            ),
+            Prefetch(
+                'documents',
+                queryset=EmployeeDocument.objects.select_related('employee').order_by('-uploaded_at', '-id'),
+            ),
         )
 
     def perform_create(self, serializer):
@@ -948,9 +1151,16 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             }
         )
 
+    def perform_update(self, serializer):
+        self._activity_update_changes = activity_changes(
+            serializer.instance, serializer.validated_data
+        )
+        serializer.save()
+
     def update(self, request, *args, **kwargs):
         emp_before = self.get_object()
         old_status = emp_before.status
+        self._activity_update_changes = {}
         kwargs['partial'] = True
         # Perform the update first
         response = super().update(request, *args, **kwargs)
@@ -978,7 +1188,11 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                     target_model='Employee',
                     target_id=emp.emp_id,
                     target_name=emp.name,
-                    details={'emp_id': emp.emp_id, 'name': emp.name, 'previous_status': old_status, 'new_status': new_status}
+                    details={
+                        'emp_id': emp.emp_id, 'name': emp.name,
+                        'previous_status': old_status, 'new_status': new_status,
+                        'changes': self._activity_update_changes,
+                    }
                 )
             elif old_status == 'inactive' and new_status == 'active':
                 try:
@@ -997,7 +1211,11 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                     target_model='Employee',
                     target_id=emp.emp_id,
                     target_name=emp.name,
-                    details={'emp_id': emp.emp_id, 'name': emp.name, 'previous_status': old_status, 'new_status': new_status}
+                    details={
+                        'emp_id': emp.emp_id, 'name': emp.name,
+                        'previous_status': old_status, 'new_status': new_status,
+                        'changes': self._activity_update_changes,
+                    }
                 )
             else:
                 log_activity(
@@ -1009,7 +1227,10 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                     target_model='Employee',
                     target_id=emp.emp_id,
                     target_name=emp.name,
-                    details={'emp_id': emp.emp_id, 'name': emp.name, 'status': new_status}
+                    details={
+                        'emp_id': emp.emp_id, 'name': emp.name, 'status': new_status,
+                        'changes': self._activity_update_changes,
+                    }
                 )
 
         return response
@@ -1210,7 +1431,11 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                     day_atts = att_map[current]
                     day_hours = sum(a.total_hours for a in day_atts)
                     period_worked_hours += day_hours
-                    period_regular_pay += day_hours * hourly_rate
+                    lateness_credit = sum(approved_lateness_credit_hours(a) for a in day_atts)
+                    payable_hours = day_hours + min(
+                        lateness_credit, max(0.0, shift_hours - day_hours)
+                    )
+                    period_regular_pay += payable_hours * hourly_rate
                     period_present += 1
                 elif is_off_day:
                     period_off_day_pay += shift_hours * hourly_rate
@@ -1317,7 +1542,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         total_hours = round(sum(att.total_hours for att in attendances), 2)
         total_days = attendances.count()
         calculated_statuses = [att.calculated_status for att in attendances]
-        late_count = calculated_statuses.count('late')
+        late_count = sum(value in ('late', 'late_approved') for value in calculated_statuses)
         on_time_count = calculated_statuses.count('on_time')
 
         return Response({
@@ -1351,16 +1576,17 @@ class EmployeeViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'])
     def employee_stats(self, request):
-        """Get overall employee statistics"""
-        total_employees = Employee.objects.count()
+        """Get active workforce totals and a separate count of employees who left."""
         active_employees = Employee.objects.filter(status='active').count()
         inactive_employees = Employee.objects.filter(status='inactive').count()
         
         today = timezone.now().date()
-        present_today = Attendance.objects.filter(date=today).values('employee').distinct().count()
+        present_today = Attendance.objects.filter(
+            date=today, employee__status='active'
+        ).values('employee').distinct().count()
         
         return Response({
-            "total_employees": total_employees,
+            "total_employees": active_employees,
             "active_employees": active_employees,
             "inactive_employees": inactive_employees,
             "present_today": present_today
@@ -1506,6 +1732,9 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_404_NOT_FOUND
             )
 
+        old_shift_entry = employee.get_shift_for_date(from_date)
+        old_shift = old_shift_entry.shift if old_shift_entry else None
+
         # End the dated assignment effective immediately before this one.
         previous_entry = employee.get_shift_for_date(from_date - timedelta(days=1))
         if previous_entry and previous_entry.from_date < from_date:
@@ -1552,7 +1781,18 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             target_model='Employee',
             target_id=employee.emp_id,
             target_name=employee.name,
-            details={'emp_id': employee.emp_id, 'shift_id': shift.id, 'shift_name': shift.name, 'from_date': str(from_date)}
+            details={
+                'emp_id': employee.emp_id,
+                'shift_id': shift.id,
+                'shift_name': shift.name,
+                'from_date': str(from_date),
+                'changes': {
+                    'shift': {
+                        'old': activity_value(old_shift),
+                        'new': activity_value(shift),
+                    }
+                },
+            }
         )
 
         serializer = EmployeeShiftHistorySerializer(history_entry)
@@ -1597,6 +1837,8 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        old_salary = get_salary_for_date(employee, effective_from)
+
         salary_entry = Salary(
             employee=employee,
             salary=salary_val,
@@ -1613,7 +1855,17 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             target_model='Employee',
             target_id=employee.emp_id,
             target_name=employee.name,
-            details={'emp_id': employee.emp_id, 'salary': float(salary_val), 'effective_from': str(effective_from)}
+            details={
+                'emp_id': employee.emp_id,
+                'salary': float(salary_val),
+                'effective_from': str(effective_from),
+                'changes': {
+                    'salary': {
+                        'old': float(old_salary) if old_salary is not None else None,
+                        'new': float(salary_val),
+                    }
+                },
+            }
         )
 
         serializer = SalarySerializer(salary_entry)
@@ -1626,6 +1878,73 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         history = EmployeeShiftHistory.objects.filter(employee=employee).order_by('-from_date')
         serializer = EmployeeShiftHistorySerializer(history, many=True)
         return Response(serializer.data)
+
+    @action(detail=True, methods=['get', 'post'], url_path='documents')
+    def documents(self, request, emp_id=None):
+        employee = self.get_object()
+        if request.method == 'GET':
+            documents = EmployeeDocument.objects.filter(employee=employee).select_related(
+                'employee'
+            ).order_by('-uploaded_at', '-id')
+            serializer = EmployeeDocumentSerializer(
+                documents, many=True, context=self.get_serializer_context()
+            )
+            return Response(serializer.data)
+
+        serializer = EmployeeDocumentSerializer(
+            data=request.data, context=self.get_serializer_context()
+        )
+        serializer.is_valid(raise_exception=True)
+        document = serializer.save(employee=employee)
+        return Response(
+            EmployeeDocumentSerializer(
+                document, context=self.get_serializer_context()
+            ).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(
+        detail=True,
+        methods=['patch', 'delete'],
+        url_path=r'documents/(?P<doc_id>[^/.]+)',
+    )
+    def document_detail(self, request, emp_id=None, doc_id=None):
+        employee = self.get_object()
+        try:
+            document = EmployeeDocument.objects.select_related('employee').get(
+                pk=doc_id, employee=employee
+            )
+        except (EmployeeDocument.DoesNotExist, ValueError):
+            return Response({'detail': 'Document not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if request.method == 'DELETE':
+            document.delete()
+            return Response(status=status.HTTP_204_NO_CONTENT)
+
+        serializer = EmployeeDocumentSerializer(
+            document, data=request.data, partial=True,
+            context=self.get_serializer_context(),
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+    @action(
+        detail=True,
+        methods=['get'],
+        url_path=r'documents/(?P<doc_id>[^/.]+)/download',
+    )
+    def document_download(self, request, emp_id=None, doc_id=None):
+        employee = self.get_object()
+        try:
+            document = EmployeeDocument.objects.get(pk=doc_id, employee=employee)
+        except (EmployeeDocument.DoesNotExist, ValueError):
+            return Response({'detail': 'Document not found.'}, status=status.HTTP_404_NOT_FOUND)
+        return FileResponse(
+            document.file.open('rb'),
+            as_attachment=True,
+            filename=document.file.name.rsplit('/', 1)[-1],
+        )
 
 
 @api_view(['GET'])
@@ -1640,7 +1959,7 @@ def employee_list(request):
     data = [{"emp_id": e.emp_id, "name": e.name} for e in employees]
     return Response(data)
 
-class StandardResultsSetPagination(PageNumberPagination):
+class StandardResultsSetPagination(PageNumberCompatPagination):
     page_size = 20
     page_size_query_param = 'page_size'
     max_page_size = 100
@@ -1656,6 +1975,87 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         return attendance_queryset_with_related(super().get_queryset())
+
+    @action(detail=False, methods=['get'], permission_classes=[CanApproveLate])
+    def pending_late_approvals(self, request):
+        """List unapproved attendance records that are currently late by their dated shift."""
+        queryset = self.get_queryset().filter(late_approved=False)
+        requested_date = request.query_params.get('date')
+        date_from = request.query_params.get('date_from')
+        date_to = request.query_params.get('date_to')
+        if requested_date:
+            try:
+                exact_date = datetime.strptime(requested_date, '%Y-%m-%d').date()
+            except ValueError:
+                return Response(
+                    {'date': 'Use YYYY-MM-DD format.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            queryset = queryset.filter(date=exact_date)
+        else:
+            if date_from:
+                queryset = queryset.filter(date__gte=date_from)
+            if date_to:
+                queryset = queryset.filter(date__lte=date_to)
+
+        pending = [attendance for attendance in queryset if attendance.calculated_status == 'late']
+        page = self.paginate_queryset(pending)
+        serializer = self.get_serializer(page if page is not None else pending, many=True)
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['post'], permission_classes=[CanApproveLate])
+    def approve_late(self, request, pk=None):
+        """Approve a currently late arrival and credit scheduled shift hours in payroll."""
+        attendance = self.get_object()
+        if attendance.late_approved:
+            return Response(
+                {'detail': 'This late arrival has already been approved.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if attendance.calculated_status != 'late':
+            return Response(
+                {'detail': 'Only a currently late arrival can be approved.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        old_calculated_status = attendance.calculated_status
+        attendance.late_approved = True
+        attendance.late_approved_by = request.user
+        attendance.late_approved_at = timezone.now()
+        attendance.status = 'late_approved'
+        attendance.message_late = attendance.calculated_late_message
+        attendance.save(update_fields=[
+            'late_approved', 'late_approved_by', 'late_approved_at',
+            'status', 'message_late', 'updated_at',
+        ])
+        log_activity(
+            request=request,
+            actor=request.user,
+            action_type='late_approve',
+            category='attendance',
+            description=(
+                f"Approved late arrival for '{attendance.employee.name}' "
+                f"(ID: {attendance.employee.emp_id}) on {attendance.date}"
+            ),
+            target_model='Attendance',
+            target_id=attendance.id,
+            target_name=attendance.employee.name,
+            details={
+                'emp_id': attendance.employee.emp_id,
+                'date': str(attendance.date),
+                'approved_by': request.user.username,
+                'changes': {
+                    'late_approved': {'old': False, 'new': True},
+                    'status': {
+                        'old': old_calculated_status,
+                        'new': attendance.calculated_status,
+                    },
+                },
+            },
+        )
+        return Response(self.get_serializer(attendance).data)
 
     def perform_create(self, serializer):
         att = serializer.save()
@@ -1680,6 +2080,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer):
+        changes = activity_changes(serializer.instance, serializer.validated_data)
         att = serializer.save()
         emp_name = att.employee.name if att.employee else 'Unknown'
         emp_id = att.employee.emp_id if att.employee else None
@@ -1697,7 +2098,8 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 'date': str(att.date),
                 'check_in': str(att.check_in) if att.check_in else None,
                 'check_out': str(att.check_out) if att.check_out else None,
-                'status': att.status
+                'status': att.status,
+                'changes': changes,
             }
         )
 
@@ -1749,18 +2151,20 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 first_att = att_list[0]
                 last_att = att_list[-1]
                 day_total_hours = round(sum(a.total_hours for a in att_list), 2)
-                is_late_val = any(a.calculated_status == 'late' for a in att_list)
-                status_val = 'late' if is_late_val else 'on_time'
+                status_val = attendance_status_for_sessions(att_list)
+                is_late_val = status_val in ('late', 'late_approved')
 
                 present_results.append({
                     "id": first_att.id,
                     "employee": first_att.employee.emp_id,
                     "employee_name": first_att.employee.name,
+                    **employee_picture_fields(first_att.employee, request),
                     "date": report_date.isoformat(),
                     "check_in": first_att.check_in.strftime('%I:%M:%S %p') if first_att.check_in else None,
                     "check_out": last_att.check_out.strftime('%I:%M:%S %p') if last_att.check_out else None,
                     "message_late": first_att.calculated_late_message,
                     "status": status_val,
+                    **late_approval_fields(first_att),
                     "total_hours": format_hours_display(day_total_hours),
                     "total_hours_value": day_total_hours,
                     "sessions_count": len(att_list),
@@ -1783,6 +2187,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                     "id": None,
                     "employee": att.employee.emp_id,
                     "employee_name": att.employee.name,
+                    **employee_picture_fields(att.employee, request),
                     "date": report_date,
                     "check_in": None,
                     "check_out": None,
@@ -1801,7 +2206,8 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             absent_count = len(absent_entries)
             inactive_count = len(inactive_entries)
             late_count = len({
-                att.employee_id for att in attendances if att.calculated_status == 'late'
+                att.employee_id for att in attendances
+                if att.calculated_status in ('late', 'late_approved')
             })
             on_time_count = max(0, present_count - late_count)
             total_hours = round(sum(att.total_hours for att in attendances), 2)
@@ -2201,18 +2607,20 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             first_att = att_list[0]
             last_att = att_list[-1]
             day_total_hours = round(sum(a.total_hours for a in att_list), 2)
-            is_late_val = any(a.calculated_status == 'late' for a in att_list)
-            status_val = 'late' if is_late_val else 'on_time'
+            status_val = attendance_status_for_sessions(att_list)
+            is_late_val = status_val in ('late', 'late_approved')
 
             attendance_details.append({
                 "id": first_att.id,
                 "employee": first_att.employee.emp_id,
                 "employee_name": first_att.employee.name,
+                **employee_picture_fields(first_att.employee, request),
                 "date": report_date.isoformat(),
                 "check_in": first_att.check_in.strftime('%I:%M:%S %p') if first_att.check_in else None,
                 "check_out": last_att.check_out.strftime('%I:%M:%S %p') if last_att.check_out else None,
                 "message_late": first_att.calculated_late_message,
                 "status": status_val,
+                **late_approval_fields(first_att),
                 "total_hours": format_hours_display(day_total_hours),
                 "total_hours_value": day_total_hours,
                 "sessions_count": len(att_list),
@@ -2253,6 +2661,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                     "id": None,
                     "employee": employee.emp_id,
                     "employee_name": employee.name,
+                    **employee_picture_fields(employee, request),
                     "date": report_date.isoformat(),
                     "check_in": None,
                     "check_out": None,
@@ -2375,7 +2784,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         total_working_records = attendances.values('employee', 'date').distinct().count()
         late_arrivals = len({
             (att.employee_id, att.date) for att in attendances
-            if att.calculated_status == 'late'
+            if att.calculated_status in ('late', 'late_approved')
         })
         active_employees_count = Employee.objects.filter(status='active').count()
 
@@ -2427,7 +2836,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         unique_employees = attendances.values('employee').distinct().count()
         late_arrivals = len({
             (att.employee_id, att.date) for att in attendances
-            if att.calculated_status == 'late'
+            if att.calculated_status in ('late', 'late_approved')
         })
 
         return Response({
@@ -2839,7 +3248,10 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         attendance_info = {
             "emp_id": employee.emp_id,
             "employee_name": employee.name,
-            "profile_img": f"http://{settings.SERVER_IP}:{settings.SERVER_PORT}{employee.profile_img.url}" if employee.profile_img else None,
+            "gender": employee.gender,
+            "age": employee.calculated_age,
+            "email": employee.email,
+            **employee_picture_fields(employee, request),
             "shift_type": employee.get_current_shift().name if employee.get_current_shift() else "N/A",
             "timestamp": now.strftime('%I:%M %p'), 
         }
@@ -3058,6 +3470,7 @@ class PaidLeaveViewSet(viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer):
+        changes = activity_changes(serializer.instance, serializer.validated_data)
         leave = serializer.save()
         emp_name = leave.employee.name if leave.employee else 'Unknown'
         emp_id = leave.employee.emp_id if leave.employee else None
@@ -3073,7 +3486,8 @@ class PaidLeaveViewSet(viewsets.ModelViewSet):
             details={
                 'emp_id': emp_id,
                 'leave_type': leave.leave_type,
-                'approved': leave.approved
+                'approved': leave.approved,
+                'changes': changes,
             }
         )
 
@@ -3097,6 +3511,8 @@ class PaidLeaveViewSet(viewsets.ModelViewSet):
     def approve(self, request, pk=None):
         """Approve a leave request"""
         leave = self.get_object()
+        old_approved = leave.approved
+        old_approved_by = leave.approved_by
         leave.approved = True
         leave.approved_by = request.data.get('approved_by', 'Admin')
         leave.save()
@@ -3111,7 +3527,14 @@ class PaidLeaveViewSet(viewsets.ModelViewSet):
             target_model='PaidLeave',
             target_id=leave.id,
             target_name=emp_name,
-            details={'emp_id': emp_id, 'approved_by': leave.approved_by}
+            details={
+                'emp_id': emp_id,
+                'approved_by': leave.approved_by,
+                'changes': {
+                    'approved': {'old': old_approved, 'new': leave.approved},
+                    'approved_by': {'old': old_approved_by, 'new': leave.approved_by},
+                },
+            }
         )
         return Response(
             {"message": "Leave approved", "leave": PaidLeaveSerializer(leave).data}
@@ -3191,6 +3614,7 @@ class ShiftViewSet(viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer):
+        changes = activity_changes(serializer.instance, serializer.validated_data)
         shift = serializer.save()
         log_activity(
             request=self.request,
@@ -3201,7 +3625,12 @@ class ShiftViewSet(viewsets.ModelViewSet):
             target_model='Shift',
             target_id=shift.id,
             target_name=shift.name,
-            details={'name': shift.name, 'start_time': str(shift.start_time), 'end_time': str(shift.end_time)}
+            details={
+                'name': shift.name,
+                'start_time': str(shift.start_time),
+                'end_time': str(shift.end_time),
+                'changes': changes,
+            }
         )
 
     def perform_destroy(self, instance):
@@ -3241,6 +3670,7 @@ class HolidayViewSet(viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer):
+        changes = activity_changes(serializer.instance, serializer.validated_data)
         holiday = serializer.save()
         log_activity(
             request=self.request,
@@ -3251,7 +3681,12 @@ class HolidayViewSet(viewsets.ModelViewSet):
             target_model='Holiday',
             target_id=holiday.id,
             target_name=holiday.name,
-            details={'name': holiday.name, 'date': str(holiday.date), 'is_paid': holiday.is_paid}
+            details={
+                'name': holiday.name,
+                'date': str(holiday.date),
+                'is_paid': holiday.is_paid,
+                'changes': changes,
+            }
         )
 
     def perform_destroy(self, instance):
@@ -3297,6 +3732,7 @@ class OvertimeViewSet(viewsets.ModelViewSet):
         )
 
     def perform_update(self, serializer):
+        changes = activity_changes(serializer.instance, serializer.validated_data)
         ot = serializer.save()
         emp_name = ot.employee.name if ot.employee else 'Unknown'
         log_activity(
@@ -3308,7 +3744,12 @@ class OvertimeViewSet(viewsets.ModelViewSet):
             target_model='Overtime',
             target_id=ot.id,
             target_name=emp_name,
-            details={'emp_id': ot.employee.emp_id if ot.employee else None, 'date': str(ot.date), 'status': ot.status}
+            details={
+                'emp_id': ot.employee.emp_id if ot.employee else None,
+                'date': str(ot.date),
+                'status': ot.status,
+                'changes': changes,
+            }
         )
 
     def perform_destroy(self, instance):
@@ -3333,6 +3774,8 @@ class OvertimeViewSet(viewsets.ModelViewSet):
         ot = self.get_object()
         if ot.status != 'pending':
             return Response({"error": "Overtime is not in pending status."}, status=status.HTTP_400_BAD_REQUEST)
+        old_status = ot.status
+        old_approved_by = ot.approved_by
         ot.status = 'approved'
         ot.approved_by = request.user if request.user.is_authenticated else None
         ot.save()
@@ -3347,7 +3790,18 @@ class OvertimeViewSet(viewsets.ModelViewSet):
             target_model='Overtime',
             target_id=ot.id,
             target_name=emp_name,
-            details={'emp_id': ot.employee.emp_id if ot.employee else None, 'date': str(ot.date), 'hours': float(tot_hrs or 0)}
+            details={
+                'emp_id': ot.employee.emp_id if ot.employee else None,
+                'date': str(ot.date),
+                'hours': float(tot_hrs or 0),
+                'changes': {
+                    'status': {'old': old_status, 'new': ot.status},
+                    'approved_by': {
+                        'old': activity_value(old_approved_by),
+                        'new': activity_value(ot.approved_by),
+                    },
+                },
+            }
         )
         return Response(OvertimeSerializer(ot).data)
 
@@ -3357,6 +3811,8 @@ class OvertimeViewSet(viewsets.ModelViewSet):
         ot = self.get_object()
         if ot.status != 'pending':
             return Response({"error": "Overtime is not in pending status."}, status=status.HTTP_400_BAD_REQUEST)
+        old_status = ot.status
+        old_approved_by = ot.approved_by
         ot.status = 'rejected'
         ot.approved_by = request.user if request.user.is_authenticated else None
         ot.save()
@@ -3370,7 +3826,17 @@ class OvertimeViewSet(viewsets.ModelViewSet):
             target_model='Overtime',
             target_id=ot.id,
             target_name=emp_name,
-            details={'emp_id': ot.employee.emp_id if ot.employee else None, 'date': str(ot.date)}
+            details={
+                'emp_id': ot.employee.emp_id if ot.employee else None,
+                'date': str(ot.date),
+                'changes': {
+                    'status': {'old': old_status, 'new': ot.status},
+                    'approved_by': {
+                        'old': activity_value(old_approved_by),
+                        'new': activity_value(ot.approved_by),
+                    },
+                },
+            }
         )
         return Response(OvertimeSerializer(ot).data)
 
@@ -3927,6 +4393,7 @@ class ComprehensiveReportView(APIView):
                 'emp_id': emp.emp_id,
                 'name': emp.name or f"Emp {emp.emp_id}",
                 'designation': emp.designation or '',
+                'education': emp.education,
                 'current_shift': shift_dict,
                 'working_hours': working_hours_display,
                 'weekly_off_day': emp.weekly_off_day,
@@ -3981,8 +4448,8 @@ class ComprehensiveReportView(APIView):
                     last_att = att_list[-1]
                     in_time = first_att.check_in.time() if first_att.check_in else None
                     out_time = last_att.check_out.time() if last_att.check_out else None
-                    is_late_day = any(a.calculated_status == 'late' for a in att_list)
-                    status_val = 'late' if is_late_day else 'on_time'
+                    status_val = attendance_status_for_sessions(att_list)
+                    is_late_day = status_val in ('late', 'late_approved')
 
                     for a in att_list:
                         s_in = a.check_in.strftime('%I:%M:%S %p') if a.check_in else '--:--'
@@ -3997,6 +4464,7 @@ class ComprehensiveReportView(APIView):
                             'total_hours_display': s_disp,
                             'status': a.calculated_status,
                             'is_late': a.is_late,
+                            **late_approval_fields(a),
                             'text': f"{s_in} - {s_out} ({s_disp})"
                         })
 
@@ -4042,6 +4510,10 @@ class ComprehensiveReportView(APIView):
                     'sessions_count': len(sessions),
                     'sessions': sessions,
                     'overtime_hours': round(ot_hours, 2),
+                    'late_approved': any(a.calculated_status == 'late_approved' for a in att_list),
+                    'late_approval_credit_hours': sum(
+                        approved_lateness_credit_hours(a) for a in att_list
+                    ),
                     'leave': on_leave,
                     'leave_type': leave_type,
                     'absent': status_val == 'absent',
@@ -4138,11 +4610,15 @@ class ComprehensiveReportView(APIView):
                 st = cell.get('status')
                 ot_h = float(cell.get('overtime_hours', 0) or 0)
 
-                if st == 'on_time' or st == 'late':
+                if st in ('on_time', 'late', 'late_approved'):
                     day_hours = float(cell.get('total_hours', 0.0) or 0.0)
                     total_hours += day_hours
                     days_present += 1
-                    regular_pay += day_hours * hr
+                    lateness_credit = float(cell.get('late_approval_credit_hours', 0) or 0)
+                    payable_hours = day_hours + min(
+                        lateness_credit, max(0.0, sh - day_hours)
+                    )
+                    regular_pay += payable_hours * hr
                 elif st == 'absent':
                     days_absent += 1
                 elif st == 'leave':
@@ -4242,7 +4718,7 @@ class ActivityLogFilter(filters.FilterSet):
         )
 
 
-class ActivityLogPagination(PageNumberPagination):
+class ActivityLogPagination(PageNumberCompatPagination):
     page_size = 25
     page_size_query_param = 'page_size'
     max_page_size = 100

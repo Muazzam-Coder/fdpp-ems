@@ -4,8 +4,8 @@ from .models import Employee, Attendance, PaidLeave, Shift, UserAccessLevel, Emp
 
 @admin.register(UserAccessLevel)
 class UserAccessLevelAdmin(admin.ModelAdmin):
-    list_display = ['user', 'role', 'created_at']
-    list_filter = ['role', 'created_at']
+    list_display = ['user', 'role', 'can_approve_late', 'created_at']
+    list_filter = ['role', 'can_approve_late', 'created_at']
     search_fields = ['user__username', 'user__email']
     readonly_fields = ['created_at', 'updated_at']
     
@@ -14,7 +14,7 @@ class UserAccessLevelAdmin(admin.ModelAdmin):
             'fields': ['user']
         }),
         ('Access Level', {
-            'fields': ['role']
+            'fields': ['role', 'can_approve_late']
         }),
         ('Timestamps', {
             'fields': ['created_at', 'updated_at'],
@@ -25,16 +25,20 @@ class UserAccessLevelAdmin(admin.ModelAdmin):
 
 @admin.register(Employee)
 class EmployeeAdmin(admin.ModelAdmin):
-    list_display = ['emp_id', 'name', 'designation', 'current_shift', 'weekly_off_day', 'status', 'date_joined']
-    list_filter = ['status', 'designation', 'current_shift', 'date_joined']
-    search_fields = ['emp_id', 'name', 'designation', 'CNIC', 'phone']
-    readonly_fields = ['emp_id', 'last_modified']
+    list_display = ['emp_id', 'name', 'email', 'gender', 'calculated_age', 'education', 'show_pic', 'use_same_photo', 'designation', 'current_shift', 'weekly_off_day', 'status', 'date_joined']
+    list_filter = ['status', 'gender', 'show_pic', 'designation', 'current_shift', 'date_joined']
+    search_fields = ['emp_id', 'name', 'email', 'designation', 'CNIC', 'phone']
+    readonly_fields = ['emp_id', 'last_modified', 'age', 'calculated_age']
+
+    @admin.display(description='Age')
+    def calculated_age(self, obj):
+        return obj.calculated_age
     fieldsets = (
         ('Employee ID', {
             'fields': ['emp_id']
         }),
         ('Personal Information', {
-            'fields': ['name', 'designation', 'profile_img', 'address', 'phone', 'CNIC']
+            'fields': ['name', 'email', 'gender', 'dob', 'calculated_age', 'education', 'designation', 'profile_img', 'display_img', 'use_same_photo', 'show_pic', 'address', 'phone', 'CNIC']
         }),
         ('Emergency Contact', {
             'fields': ['relative', 'r_phone', 'r_address']
@@ -53,10 +57,13 @@ class EmployeeAdmin(admin.ModelAdmin):
 
 @admin.register(Attendance)
 class AttendanceAdmin(admin.ModelAdmin):
-    list_display = ['date', 'employee', 'check_in', 'check_out', 'total_hours', 'status']
+    list_display = ['date', 'employee', 'check_in', 'check_out', 'total_hours', 'status', 'late_approved']
     list_filter = ['date', 'status', 'employee__current_shift']
     search_fields = ['employee__emp_id', 'employee__name']
-    readonly_fields = ['total_hours', 'overtime_hours', 'is_late', 'created_at', 'updated_at']
+    readonly_fields = [
+        'total_hours', 'overtime_hours', 'is_late', 'late_approved',
+        'late_approved_by', 'late_approved_at', 'created_at', 'updated_at',
+    ]
     
     fieldsets = (
         ('Employee', {
@@ -64,6 +71,9 @@ class AttendanceAdmin(admin.ModelAdmin):
         }),
         ('Attendance Details', {
             'fields': ['date', 'check_in', 'check_out', 'status', 'message_late']
+        }),
+        ('Late Approval', {
+            'fields': ['late_approved', 'late_approved_by', 'late_approved_at'],
         }),
         ('Calculated Fields', {
             'fields': ['total_hours', 'overtime_hours', 'is_late'],

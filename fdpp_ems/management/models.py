@@ -1,10 +1,30 @@
 from django.db import models
 from django.contrib.auth.models import User
 from django.utils import timezone
-from django.db.models.signals import pre_save, post_save
+from django.db.models.signals import pre_save, post_save, post_delete
 from django.dispatch import receiver
+from django.core.files.storage import FileSystemStorage
+from django.core.validators import FileExtensionValidator
 from datetime import timedelta, datetime, time
 from django.conf import settings
+from django.utils.deconstruct import deconstructible
+from django.utils.text import slugify
+from pathlib import Path
+import os
+
+
+@deconstructible
+class EmployeeDocumentStorage(FileSystemStorage):
+    """Store employee identity documents in the repository-root documents folder."""
+    def __init__(self):
+        super().__init__(location=Path(settings.BASE_DIR).parent / 'documents')
+
+
+def employee_document_upload_path(instance, filename):
+    employee = instance.employee
+    employee_folder = f"{slugify(employee.name or 'employee')}-{employee.emp_id}"
+    safe_filename = os.path.basename(filename)
+    return f'{employee_folder}/{safe_filename}'
 
 def get_current_date():
     """Get current date for default field value"""
@@ -29,6 +49,7 @@ class UserAccessLevel(models.Model):
 
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='access_level')
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='manager')
+    can_approve_late = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -102,7 +123,24 @@ class Employee(models.Model):
     emp_id = models.IntegerField(unique=True, editable=False, db_index=True)
     name = models.CharField(max_length=255, null=True, blank=True)
     designation = models.CharField(max_length=255, null=True, blank=True)
-    profile_img = models.ImageField(upload_to='profiles/', null=True, blank=True)
+    profile_img = models.ImageField(upload_to='employees/records/', null=True, blank=False)
+    display_img = models.ImageField(upload_to='employees/display/', null=True, blank=True)
+    use_same_photo = models.BooleanField(default=False)
+    show_pic = models.BooleanField(default=False)
+    gender = models.CharField(
+        max_length=20,
+        choices=[('male', 'Male'), ('female', 'Female'), ('other', 'Other')],
+        null=True,
+        blank=True,
+    )
+    dob = models.DateField(null=True, blank=True)
+    age = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        help_text='Legacy age value; API age is calculated from dob when available.',
+    )
+    email = models.EmailField(max_length=254, null=True, blank=True)
+    education = models.TextField(null=True, blank=True)
 
     salary = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, default=None)
     hourly_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, default=None)
@@ -153,6 +191,21 @@ class Employee(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.emp_id})"
+
+    @property
+    def calculated_age(self):
+        """Calculate age from date of birth, falling back for legacy records."""
+        if not self.dob:
+            return self.age
+        today = timezone.now().date()
+        return today.year - self.dob.year - (
+            (today.month, today.day) < (self.dob.month, self.dob.day)
+        )
+
+    def save(self, *args, **kwargs):
+        if not self.display_img:
+            self.show_pic = False
+        super().save(*args, **kwargs)
 
     @property
     def total_hours_today(self):
@@ -235,6 +288,45 @@ class EmployeeShiftHistory(models.Model):
         """Close this shift assignment on the given date."""
         self.to_date = on_date - timedelta(days=1)
         self.save()
+
+
+class EmployeeDocument(models.Model):
+    DOC_TYPE_CHOICES = [
+        ('national_id', 'National ID / CNIC'),
+        ('driving_license', 'Driving License'),
+        ('passport', 'Passport'),
+        ('work_permit', 'Work Permit / Visa'),
+        ('org_id', 'Employee / Organization ID'),
+        ('security_badge', 'Security / Access Badge'),
+        ('clearance_doc', 'Department Clearance'),
+        ('other', 'Other Official ID'),
+    ]
+
+    employee = models.ForeignKey(
+        Employee, on_delete=models.CASCADE, related_name='documents'
+    )
+    doc_type = models.CharField(max_length=30, choices=DOC_TYPE_CHOICES)
+    custom_type = models.CharField(max_length=120, blank=True, default='')
+    doc_number = models.CharField(max_length=120, blank=True, default='')
+    expiry_date = models.DateField(null=True, blank=True)
+    file = models.FileField(
+        storage=EmployeeDocumentStorage(),
+        upload_to=employee_document_upload_path,
+        validators=[FileExtensionValidator(['jpg', 'jpeg', 'png', 'webp', 'pdf'])],
+    )
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-uploaded_at', '-id']
+
+    def __str__(self):
+        return f'{self.get_doc_type_display()} for {self.employee.name} ({self.employee.emp_id})'
+
+
+@receiver(post_delete, sender=EmployeeDocument)
+def delete_employee_document_file(sender, instance, **kwargs):
+    if instance.file:
+        instance.file.delete(save=False)
 
 
 class Salary(models.Model):
@@ -468,6 +560,7 @@ class Attendance(models.Model):
     STATUS_CHOICES = [
         ('on_time', 'On Time'),
         ('late', 'Late'),
+        ('late_approved', 'Late (Approved)'),
         ('absent', 'Absent'),
         ('on_leave', 'On Leave'),
     ]
@@ -483,6 +576,12 @@ class Attendance(models.Model):
     check_out = models.DateTimeField(null=True, blank=True)
     message_late = models.TextField(null=True, blank=True, verbose_name="Message (late)")
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='on_time')
+    late_approved = models.BooleanField(default=False)
+    late_approved_by = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='approved_late_attendances'
+    )
+    late_approved_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
@@ -526,17 +625,19 @@ class Attendance(models.Model):
     @property
     def calculated_status(self):
         """Calculate present status from the saved punch and shift for its date."""
-        if self.status not in ('on_time', 'late') or not self.check_in:
+        if self.status not in ('on_time', 'late', 'late_approved') or not self.check_in:
             return self.status
         shift_start, _ = get_employee_shift_times(self.employee, self.date)
         if shift_start is None:
             return self.status
-        return 'late' if self.is_late else 'on_time'
+        if not self.is_late:
+            return 'on_time'
+        return 'late_approved' if self.late_approved else 'late'
 
     @property
     def calculated_late_message(self):
         """Rebuild the late message from the saved punch and assigned shift."""
-        if not self.check_in or self.calculated_status not in ('on_time', 'late'):
+        if not self.check_in or self.calculated_status not in ('on_time', 'late', 'late_approved'):
             return self.message_late
 
         shift_start, _ = get_employee_shift_times(self.employee, self.date)
@@ -556,7 +657,7 @@ class Attendance(models.Model):
             delay = f'{hours}h'
         else:
             delay = f'{minutes}m'
-        return f'{delay} late'
+        return f'{delay} late (approved)' if self.calculated_status == 'late_approved' else f'{delay} late'
 
 
 class PaidLeave(models.Model):
@@ -641,6 +742,7 @@ class ActivityLog(models.Model):
         ('attendance_manual_create', 'Manual Attendance Created'),
         ('attendance_update', 'Attendance Updated'),
         ('attendance_delete', 'Attendance Deleted'),
+        ('late_approve', 'Late Arrival Approved'),
 
         # Leave
         ('leave_apply', 'Leave Applied'),
