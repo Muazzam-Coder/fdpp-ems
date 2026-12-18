@@ -5,6 +5,8 @@ from .views import (
     AuthViewSet, UserAccessLevelViewSet, HolidayViewSet, OvertimeViewSet,
     ActivityLogViewSet,
     ComprehensiveReportView,
+    PermissionCatalogViewSet, PermissionRoleViewSet, current_user_access,
+    NotificationViewSet,
 )
 from .views import employee_list
 
@@ -22,8 +24,13 @@ router.register(r'access-levels', UserAccessLevelViewSet, basename='access-level
 router.register(r'users', UserAccessLevelViewSet, basename='user')
 router.register(r'activities', ActivityLogViewSet, basename='activity')
 router.register(r'activity-logs', ActivityLogViewSet, basename='activity-log')
+router.register(r'ui-modules', PermissionCatalogViewSet, basename='ui-module')
+router.register(r'permissions', PermissionCatalogViewSet, basename='permission')
+router.register(r'roles', PermissionRoleViewSet, basename='role')
+router.register(r'notifications', NotificationViewSet, basename='notification')
 
 urlpatterns = [
+    path('me/', current_user_access, name='current-user-access'),
     path('employee_list/', employee_list, name='employee_list'),
     path('reports/comprehensive/', ComprehensiveReportView.as_view(), name='comprehensive_report'),
     path('', include(router.urls)),

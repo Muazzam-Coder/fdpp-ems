@@ -24,17 +24,15 @@ django_asgi_app = get_asgi_application()
 
 # Now import consumers after Django is initialized
 from management import consumers
+from management.ws_auth import JWTAuthMiddleware
 
 websocket_urlpatterns = [
     # re_path(r'ws/attendance/$', consumers.AttendanceConsumer.as_asgi()),
     re_path(r'ws/biometric/$', consumers.BiometricConsumer.as_asgi()),
+    re_path(r'ws/notifications/$', consumers.NotificationConsumer.as_asgi()),
 ]
 
 application = ProtocolTypeRouter({
     'http': django_asgi_app,
-    'websocket': AuthMiddlewareStack(
-        URLRouter(
-            websocket_urlpatterns
-        )
-    ),
+    'websocket': AuthMiddlewareStack(JWTAuthMiddleware(URLRouter(websocket_urlpatterns))),
 })

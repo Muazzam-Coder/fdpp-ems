@@ -6,11 +6,14 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.filters import SearchFilter
+from rest_framework.exceptions import ValidationError
 from django_filters import rest_framework as filters
 from django.contrib.auth.models import User
 from .models import (
     Employee, EmployeeDocument, Attendance, PaidLeave, Shift, UserAccessLevel,
-    InactiveAttendanceAttempt, EmployeeShiftHistory, Holiday, Overtime,
+    UiModule, AccessPermission, PermissionRole,
+    InactiveAttendanceAttempt, EmployeeShiftHistory, Holiday, Overtime, Notification,
     Salary, get_employee_shift_times, get_overtime_max_allowed,
     get_salary_for_date, get_duty_date_for_check_in,
     ActivityLog, log_activity
@@ -18,12 +21,14 @@ from .models import (
 from .serializers import (
     EmployeeSerializer, EmployeeDocumentSerializer, AttendanceSerializer, PaidLeaveSerializer,
     ShiftSerializer, UserAccessLevelSerializer,
+    UiModuleSerializer, AccessPermissionSerializer, PermissionRoleSerializer,
     CreateAdminManagerSerializer, RegisterSerializer,
     ChangePasswordSerializer, AdminSetPasswordSerializer,
     EmployeeShiftHistorySerializer, HolidaySerializer, OvertimeSerializer,
     SalarySerializer,
     ComprehensiveReportInputSerializer,
     ActivityLogSerializer,
+    NotificationSerializer,
 )
 from django.db.models import Q, Prefetch
 from datetime import datetime, timedelta, date, time
@@ -48,7 +53,7 @@ except Exception:
 def attendance_queryset_with_related(queryset):
     """Load employee shift history and approved overtime in batched queries."""
     return queryset.select_related(
-        'employee', 'employee__current_shift', 'late_approved_by'
+        'employee', 'employee__current_shift', 'late_approved_by', 'late_rejected_by'
     ).prefetch_related(
         Prefetch(
             'employee__shift_history',
@@ -89,6 +94,46 @@ def broadcast_biometric_event_async(event_type, payload_data, group_name="biomet
 
     threading.Thread(target=_send, daemon=True).start()
 
+
+def create_permission_notifications(event_type, title, message, data=None):
+    """Persist and privately push an event to users with notifications.view."""
+    allowed_access = UserAccessLevel.objects.filter(
+        Q(permission_role__permissions__slug='notifications.view', permission_role__permissions__is_active=True)
+        | Q(extra_permissions__slug='notifications.view', extra_permissions__is_active=True)
+    ).exclude(denied_permissions__slug='notifications.view').distinct()
+    recipients = User.objects.filter(is_active=True).filter(
+        Q(is_superuser=True) | Q(access_level__in=allowed_access)
+    ).distinct()
+    notifications = [
+        Notification(
+            recipient=recipient,
+            event_type=event_type,
+            title=title,
+            message=message,
+            data=data or {},
+        )
+        for recipient in recipients
+    ]
+    created = Notification.objects.bulk_create(notifications)
+    channel_layer = get_channel_layer()
+    if not channel_layer:
+        return created
+
+    for item in created:
+        payload = NotificationSerializer(item).data
+        user_group = f'notifications_user_{item.recipient_id}'
+
+        def _push(group=user_group, event_payload=payload):
+            try:
+                async_to_sync(channel_layer.group_send)(
+                    group, {'type': 'notification_event', 'data': event_payload}
+                )
+            except Exception:
+                logging.getLogger('management').exception('Notification WebSocket push failed')
+
+        threading.Thread(target=_push, daemon=True).start()
+    return created
+
 # Grace period for lateness in minutes (configurable via Django settings)
 LATE_GRACE_MINUTES = getattr(settings, 'LATE_GRACE_MINUTES', 10)
 
@@ -111,6 +156,35 @@ def can_approve_late(user):
         return bool(user.access_level.can_approve_late)
     except (AttributeError, UserAccessLevel.DoesNotExist):
         return False
+
+
+def effective_permission_ids(user):
+    """Resolve role grants plus user grants, applying user denials last."""
+    # Django superusers always receive every active permission, including catalog
+    # entries added later. Their role and per-user denials do not limit access.
+    if getattr(user, 'is_superuser', False):
+        return set(AccessPermission.objects.filter(is_active=True).values_list('id', flat=True))
+    try:
+        access = user.access_level
+    except (AttributeError, UserAccessLevel.DoesNotExist):
+        return set()
+
+    role = access.permission_role
+    if role:
+        granted = set(role.permissions.filter(is_active=True).values_list('id', flat=True))
+    elif is_admin(user):
+        granted = set(AccessPermission.objects.filter(is_active=True).values_list('id', flat=True))
+    else:
+        granted = set()
+    granted.update(access.extra_permissions.filter(is_active=True).values_list('id', flat=True))
+    denied = set(access.denied_permissions.values_list('id', flat=True))
+    return granted - denied
+
+
+def user_has_permission(user, slug):
+    return AccessPermission.objects.filter(
+        id__in=effective_permission_ids(user), slug=slug, is_active=True
+    ).exists()
 
 
 def attendance_status_for_sessions(attendances):
@@ -255,6 +329,16 @@ def employee_picture_fields(employee, request=None):
     }
 
 
+def employee_profile_picture_fields(employee, request=None):
+    """Expose the portal profile image independently of attendance show_pic."""
+    image_url = None
+    if employee.profile_img:
+        image_url = employee.profile_img.url
+        if request is not None:
+            image_url = request.build_absolute_uri(image_url)
+    return {'profile_img': image_url}
+
+
 def parse_date_range_params(request):
     """Helper to parse date or start_date/end_date (or date_from/date_to) query params.
     Returns (start_date, end_date, error_message).
@@ -292,7 +376,7 @@ def parse_date_range_params(request):
     return s_date, e_date, None
 
 
-def build_employee_detailed_logs(employee, start_date, end_date):
+def build_employee_detailed_logs(employee, start_date, end_date, request=None):
     """Generate detailed breakdown of all punch sessions and daily summaries for an employee."""
     attendances = attendance_queryset_with_related(Attendance.objects.filter(
         employee=employee,
@@ -498,7 +582,7 @@ def build_employee_detailed_logs(employee, start_date, end_date):
             "gender": employee.gender,
             "age": employee.calculated_age,
             "email": employee.email,
-            **employee_picture_fields(employee),
+            **employee_profile_picture_fields(employee, request),
             "status": employee.status,
             "current_shift": shift_info,
             "weekly_off_day": employee.weekly_off_day,
@@ -616,12 +700,234 @@ class IsAdmin(IsAuthenticated):
 
 
 class CanApproveLate(IsAuthenticated):
-    """Permission for users explicitly allowed to approve late arrivals."""
+    """Permission for users granted attendance.approve_late; admins bypass role grants."""
     def has_permission(self, request, view):
-        return super().has_permission(request, view) and can_approve_late(request.user)
+        if not super().has_permission(request, view):
+            return False
+        return user_has_permission(request.user, 'attendance.approve_late')
+
+
+class ConfigurableAccess(IsAuthenticated):
+    """Enforce role permission slugs for operational viewsets; admins bypass grants."""
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        module = (
+            getattr(view, 'permission_module', None)
+            or getattr(getattr(view, 'cls', None), 'permission_module', None)
+            or view.__class__.__name__.replace('ViewSet', '').lower()
+        )
+        module_aliases = {'paidleave': 'leaves', 'useraccesslevel': 'users', 'activitylog': 'activities'}
+        module = module_aliases.get(module.lower(), module.lower())
+        action = getattr(view, 'action', None) or request.method.lower()
+        custom_map = {
+            ('notifications', 'unread_count'): 'notifications.view',
+            ('notifications', 'mark_read'): 'notifications.view',
+            ('notifications', 'mark_all_read'): 'notifications.view',
+            ('employees', 'partial_update'): 'employees.update', ('employees', 'update'): 'employees.update',
+            ('employees', 'destroy'): 'employees.deactivate', ('employees', 'create'): 'employees.create',
+            ('shifts', 'destroy'): 'shifts.delete',
+            ('holidays', 'destroy'): 'holidays.delete',
+            ('attendance', 'partial_update'): 'attendance.update', ('attendance', 'update'): 'attendance.update',
+            ('attendance', 'destroy'): 'attendance.delete', ('attendance', 'create'): 'attendance.create',
+            ('leaves', 'approve'): 'leaves.approve', ('leaves', 'reject'): 'leaves.reject',
+            ('leaves', 'create'): 'leaves.create', ('leaves', 'destroy'): 'leaves.delete',
+            ('leaves', 'update'): 'leaves.update', ('leaves', 'partial_update'): 'leaves.update',
+            ('shifts', 'create'): 'shifts.create', ('shifts', 'update'): 'shifts.update',
+            ('shifts', 'partial_update'): 'shifts.update', ('shifts', 'destroy'): 'shifts.delete',
+            ('overtime', 'create'): 'overtime.create', ('overtime', 'approve'): 'overtime.approve',
+            ('overtime', 'reject'): 'overtime.reject', ('overtime', 'update'): 'overtime.update',
+            ('overtime', 'partial_update'): 'overtime.update', ('overtime', 'destroy'): 'overtime.delete',
+            ('holidays', 'create'): 'holidays.create', ('holidays', 'update'): 'holidays.update',
+            ('holidays', 'partial_update'): 'holidays.update', ('holidays', 'destroy'): 'holidays.delete',
+            ('activities', 'list'): 'activities.view', ('activities', 'retrieve'): 'activities.view',
+            ('users', 'list'): 'users.view', ('users', 'retrieve'): 'users.view',
+            ('users', 'create'): 'users.manage', ('users', 'update'): 'users.manage',
+            ('users', 'partial_update'): 'users.manage', ('users', 'destroy'): 'users.manage',
+        }
+        slug = custom_map.get((module, action))
+        if slug is None:
+            if action in ('list', 'retrieve'):
+                slug = f'{module}.view'
+            elif action in ('create', 'get', 'head', 'options'):
+                slug = f'{module}.create' if action == 'create' else f'{module}.view'
+            elif action in ('update', 'partial_update', 'destroy'):
+                slug = f'{module}.update'
+            else:
+                # Custom actions are independently grantable and fail closed until
+                # an administrator assigns the matching module.action permission.
+                slug = f'{module}.{action}'
+        return user_has_permission(request.user, slug)
+
+
+def access_profile(user):
+    """Current, database-backed access profile used by login and /me."""
+    if getattr(user, 'is_superuser', False):
+        permissions = AccessPermission.objects.filter(is_active=True)
+        modules = UiModule.objects.filter(is_active=True)
+        return {
+            'role_name': 'Superuser',
+            'default_module': 'dashboard',
+            'modules': list(modules.order_by('sort_order').values_list('key', flat=True)),
+            'permissions': list(permissions.order_by('slug').values_list('slug', flat=True)),
+        }
+    access = getattr(user, 'access_level', None)
+    role = getattr(access, 'permission_role', None)
+    if role:
+        # An explicitly assigned role is authoritative for non-superuser accounts.
+        permission_ids = effective_permission_ids(user)
+        permissions = AccessPermission.objects.filter(id__in=permission_ids, is_active=True)
+        role_module_ids = set(role.allowed_modules.filter(is_active=True).values_list('id', flat=True))
+        grant_module_ids = set(permissions.values_list('module_id', flat=True))
+        modules = UiModule.objects.filter(
+            id__in=role_module_ids.union(grant_module_ids), is_active=True
+        )
+        role_name = role.name
+        default_module = role.default_module.key if role.default_module else None
+    elif is_admin(user):
+        # Compatibility fallback for privileged legacy users without a role.
+        modules = UiModule.objects.filter(is_active=True)
+        permissions = AccessPermission.objects.filter(
+            id__in=effective_permission_ids(user), is_active=True
+        )
+        role_name = 'Administrator'
+        default_module = 'dashboard'
+    else:
+        modules = UiModule.objects.none()
+        permissions = AccessPermission.objects.none()
+        role_name = 'Manager'
+        default_module = None
+    return {
+        'role_name': role_name,
+        'default_module': default_module,
+        'modules': list(modules.order_by('sort_order').values_list('key', flat=True)),
+        'permissions': list(permissions.order_by('slug').values_list('slug', flat=True)),
+    }
+
+
+class PermissionCatalogViewSet(viewsets.ReadOnlyModelViewSet):
+    permission_classes = [IsAdmin]
+    pagination_class = None
+
+    def get_queryset(self):
+        if self.basename == 'ui-module':
+            return UiModule.objects.all()
+        return AccessPermission.objects.select_related('module').all()
+
+    def get_serializer_class(self):
+        return UiModuleSerializer if self.basename == 'ui-module' else AccessPermissionSerializer
+
+
+class PermissionRoleViewSet(viewsets.ModelViewSet):
+    queryset = PermissionRole.objects.prefetch_related('allowed_modules', 'permissions').select_related('default_module')
+    serializer_class = PermissionRoleSerializer
+    permission_classes = [IsAdmin]
+    pagination_class = None
+
+    def perform_destroy(self, instance):
+        if instance.is_system:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied('System roles cannot be deleted.')
+        instance.delete()
+
+
+def filter_created_at_params(queryset, params):
+    """Filter a queryset by created date; date values use YYYY-MM-DD."""
+    for parameter, lookup in (
+        ('created_at', 'created_at__date'),
+        ('created_from', 'created_at__date__gte'),
+        ('created_to', 'created_at__date__lte'),
+    ):
+        value = params.get(parameter)
+        if not value:
+            continue
+        try:
+            parsed = date.fromisoformat(value)
+        except (TypeError, ValueError):
+            raise ValidationError({parameter: 'Use YYYY-MM-DD format.'})
+        queryset = queryset.filter(**{lookup: parsed})
+    return queryset
+
+
+class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
+    permission_module = 'notifications'
+    serializer_class = NotificationSerializer
+    permission_classes = [ConfigurableAccess]
+
+    def get_queryset(self):
+        queryset = Notification.objects.filter(recipient=self.request.user)
+        search = self.request.query_params.get('search', '').strip()
+        created_by = self.request.query_params.get('created_by', '').strip()
+        notification_type = self.request.query_params.get('type', '').strip().lower()
+        event_type = self.request.query_params.get('event_type', '').strip()
+        is_read = self.request.query_params.get('is_read', '').strip().lower()
+        if notification_type:
+            event_prefixes = {
+                'leave': 'leave_',
+                'overtime': 'overtime_',
+            }
+            prefix = event_prefixes.get(notification_type)
+            if prefix is None:
+                raise ValidationError({'type': 'Use either "leave" or "overtime".'})
+            queryset = queryset.filter(event_type__startswith=prefix)
+        if event_type:
+            queryset = queryset.filter(event_type=event_type)
+        if is_read:
+            if is_read not in ('true', 'false'):
+                raise ValidationError({'is_read': 'Use either "true" or "false".'})
+            queryset = queryset.filter(is_read=(is_read == 'true'))
+        if search:
+            queryset = queryset.filter(
+                Q(title__icontains=search)
+                | Q(message__icontains=search)
+                | Q(event_type__icontains=search)
+                | Q(data__approved_by__icontains=search)
+                | Q(data__employee_id=search)
+            )
+        if created_by:
+            queryset = queryset.filter(
+                Q(message__icontains=created_by)
+                | Q(data__approved_by__icontains=created_by)
+                | Q(data__employee_id=created_by)
+            )
+        queryset = filter_created_at_params(queryset, self.request.query_params)
+        return queryset.order_by('-created_at', '-id')
+
+    @action(detail=False, methods=['get'])
+    def unread_count(self, request):
+        count = self.get_queryset().filter(is_read=False).count()
+        return Response({'unread_count': count})
+
+    @action(detail=True, methods=['post'])
+    def mark_read(self, request, pk=None):
+        notification = self.get_object()
+        if not notification.is_read:
+            notification.is_read = True
+            notification.read_at = timezone.now()
+            notification.save(update_fields=['is_read', 'read_at'])
+        return Response(self.get_serializer(notification).data)
+
+    @action(detail=False, methods=['post'])
+    def mark_all_read(self, request):
+        now = timezone.now()
+        updated = self.get_queryset().filter(is_read=False).update(is_read=True, read_at=now)
+        return Response({'updated_count': updated})
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def current_user_access(request):
+    user = request.user
+    profile = access_profile(user)
+    return Response({
+        'id': user.id, 'username': user.username, 'email': user.email,
+        'first_name': user.first_name, 'last_name': user.last_name,
+        **profile,
+    })
 
 # Authentication ViewSet
 class AuthViewSet(viewsets.ViewSet):
+    permission_module = 'auth'
     permission_classes = [AllowAny]
     
     @action(detail=False, methods=['post'])
@@ -685,7 +991,8 @@ class AuthViewSet(viewsets.ViewSet):
         serializer = CreateAdminManagerSerializer(data=request.data)
         if serializer.is_valid():
             user = serializer.save()
-            role_val = serializer.validated_data['role']
+            role_val = user.access_level.role
+            assigned_role = user.access_level.permission_role
 
             log_activity(
                 request=request,
@@ -707,7 +1014,8 @@ class AuthViewSet(viewsets.ViewSet):
                     "email": user.email,
                     "first_name": user.first_name,
                     "last_name": user.last_name,
-                    "role": role_val,
+                    "permission_role": assigned_role.id if assigned_role else None,
+                    "permission_role_name": assigned_role.name if assigned_role else None,
                     "profile_img": None
                 }
             }
@@ -754,7 +1062,8 @@ class AuthViewSet(viewsets.ViewSet):
                     "email": user.email,
                     "first_name": user.first_name,
                     "last_name": user.last_name,
-                    "role": role
+                    "role": role,
+                    **access_profile(user),
                 }, status=status.HTTP_200_OK)
             except UserAccessLevel.DoesNotExist:
                 # Try to get employee profile if user has one
@@ -814,7 +1123,7 @@ class AuthViewSet(viewsets.ViewSet):
             status=status.HTTP_401_UNAUTHORIZED
         )
 
-    @action(detail=False, methods=['post'], permission_classes=[IsAuthenticated])
+    @action(detail=False, methods=['post'], permission_classes=[ConfigurableAccess])
     def change_password(self, request):
         """Change current user's password, or admin can change any user's password"""
         serializer = ChangePasswordSerializer(data=request.data)
@@ -932,6 +1241,9 @@ class UserAccessLevelViewSet(viewsets.ModelViewSet):
     queryset = UserAccessLevel.objects.all().select_related('user')
     serializer_class = UserAccessLevelSerializer
     permission_classes = [IsAdmin]
+    filter_backends = (filters.DjangoFilterBackend, SearchFilter)
+    filterset_fields = ['permission_role']
+    search_fields = ['user__username', 'user__email', 'user__first_name', 'user__last_name']
 
     def get_object(self):
         lookup_url_kwarg = self.lookup_url_kwarg or self.lookup_field
@@ -1111,13 +1423,14 @@ class EmployeePagination(PageNumberCompatPagination):
     page_size_query_param = 'page_size'
     max_page_size = 100
 class EmployeeViewSet(viewsets.ModelViewSet):
+    permission_module = 'employees'
     queryset = Employee.objects.all().order_by('emp_id')
     pagination_class = EmployeePagination
     serializer_class = EmployeeSerializer
     filterset_class = EmployeeFilter
     filter_backends = (filters.DjangoFilterBackend,)
     lookup_field = 'emp_id'  # Use emp_id for URL lookups like /employees/EMP001/
-    permission_classes = [IsAuthenticated]
+    permission_classes = [ConfigurableAccess]
 
     def get_queryset(self):
         return super().get_queryset().prefetch_related(
@@ -1251,7 +1564,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         )
         instance.delete()
 
-    @action(detail=True, methods=['post'], permission_classes=[IsAdmin])
+    @action(detail=True, methods=['post'], permission_classes=[ConfigurableAccess])
     def change_password(self, request, emp_id=None):
         """Change password for an employee's user account"""
         employee = self.get_object()
@@ -1310,10 +1623,14 @@ class EmployeeViewSet(viewsets.ModelViewSet):
 
         def month_days_for_period(p_start, p_end):
             total = 0
-            current = p_start
+            current = date(p_start.year, p_start.month, 1)
             while current <= p_end:
                 total += days_in_month(current)
-                current = date(current.year, current.month + 1, 1)
+                current = (
+                    date(current.year + 1, 1, 1)
+                    if current.month == 12
+                    else date(current.year, current.month + 1, 1)
+                )
             return total / ((p_end - p_start).days + 1) if p_start == p_end else total
 
         shift_entries = EmployeeShiftHistory.objects.filter(
@@ -1564,7 +1881,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         start_date, end_date, err = parse_date_range_params(request)
         if err:
             return Response({"error": err}, status=status.HTTP_400_BAD_REQUEST)
-        data = build_employee_detailed_logs(employee, start_date, end_date)
+        data = build_employee_detailed_logs(employee, start_date, end_date, request)
         return Response(data)
 
     @action(detail=False, methods=['get'])
@@ -1948,7 +2265,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([ConfigurableAccess])
 def employee_list(request):
     """Return a simple list of all employees with `id` (emp_id) and `name`.
 
@@ -1959,6 +2276,9 @@ def employee_list(request):
     data = [{"emp_id": e.emp_id, "name": e.name} for e in employees]
     return Response(data)
 
+
+employee_list.cls.permission_module = 'employees'
+
 class StandardResultsSetPagination(PageNumberCompatPagination):
     page_size = 20
     page_size_query_param = 'page_size'
@@ -1966,11 +2286,12 @@ class StandardResultsSetPagination(PageNumberCompatPagination):
 
 
 class AttendanceViewSet(viewsets.ModelViewSet):
+    permission_module = 'attendance'
     queryset = Attendance.objects.all().order_by('date')
     serializer_class = AttendanceSerializer
     filter_backends = (filters.DjangoFilterBackend,)
     filterset_class = AttendanceFilter
-    permission_classes = [IsAuthenticated]
+    permission_classes = [ConfigurableAccess]
     pagination_class = StandardResultsSetPagination
 
     def get_queryset(self):
@@ -1979,7 +2300,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], permission_classes=[CanApproveLate])
     def pending_late_approvals(self, request):
         """List unapproved attendance records that are currently late by their dated shift."""
-        queryset = self.get_queryset().filter(late_approved=False)
+        queryset = self.get_queryset().filter(late_approved=False, late_rejected=False)
         requested_date = request.query_params.get('date')
         date_from = request.query_params.get('date_from')
         date_to = request.query_params.get('date_to')
@@ -2009,6 +2330,11 @@ class AttendanceViewSet(viewsets.ModelViewSet):
     def approve_late(self, request, pk=None):
         """Approve a currently late arrival and credit scheduled shift hours in payroll."""
         attendance = self.get_object()
+        reason = str(request.data.get('reason', '')).strip()
+        if not reason:
+            return Response({'reason': 'This field is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if attendance.late_rejected:
+            return Response({'detail': 'A rejected late arrival cannot be approved.'}, status=status.HTTP_400_BAD_REQUEST)
         if attendance.late_approved:
             return Response(
                 {'detail': 'This late arrival has already been approved.'},
@@ -2024,10 +2350,11 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         attendance.late_approved = True
         attendance.late_approved_by = request.user
         attendance.late_approved_at = timezone.now()
+        attendance.late_approval_reason = reason
         attendance.status = 'late_approved'
         attendance.message_late = attendance.calculated_late_message
         attendance.save(update_fields=[
-            'late_approved', 'late_approved_by', 'late_approved_at',
+            'late_approved', 'late_approved_by', 'late_approved_at', 'late_approval_reason',
             'status', 'message_late', 'updated_at',
         ])
         log_activity(
@@ -2048,10 +2375,48 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 'approved_by': request.user.username,
                 'changes': {
                     'late_approved': {'old': False, 'new': True},
+                    'late_approval_reason': {'old': None, 'new': reason},
                     'status': {
                         'old': old_calculated_status,
                         'new': attendance.calculated_status,
                     },
+                },
+            },
+        )
+        return Response(self.get_serializer(attendance).data)
+
+    @action(detail=True, methods=['post'], permission_classes=[CanApproveLate])
+    def reject_late(self, request, pk=None):
+        """Reject a currently late arrival and retain the rejection reason for audit."""
+        attendance = self.get_object()
+        reason = str(request.data.get('reason', '')).strip()
+        if not reason:
+            return Response({'reason': 'This field is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if attendance.late_approved:
+            return Response({'detail': 'An approved late arrival cannot be rejected.'}, status=status.HTTP_400_BAD_REQUEST)
+        if attendance.calculated_status != 'late':
+            return Response({'detail': 'Only a currently late arrival can be rejected.'}, status=status.HTTP_400_BAD_REQUEST)
+        if attendance.late_rejected:
+            return Response({'detail': 'This late arrival has already been rejected.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        attendance.late_rejected = True
+        attendance.late_rejected_by = request.user
+        attendance.late_rejected_at = timezone.now()
+        attendance.late_rejection_reason = reason
+        attendance.save(update_fields=[
+            'late_rejected', 'late_rejected_by', 'late_rejected_at',
+            'late_rejection_reason', 'updated_at',
+        ])
+        log_activity(
+            request=request, actor=request.user, action_type='late_reject', category='attendance',
+            description=f"Rejected late arrival for '{attendance.employee.name}' (ID: {attendance.employee.emp_id}) on {attendance.date}",
+            target_model='Attendance', target_id=attendance.id, target_name=attendance.employee.name,
+            details={
+                'emp_id': attendance.employee.emp_id, 'date': str(attendance.date),
+                'rejected_by': request.user.username,
+                'changes': {
+                    'late_rejected': {'old': False, 'new': True},
+                    'late_rejection_reason': {'old': None, 'new': reason},
                 },
             },
         )
@@ -2614,7 +2979,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 "id": first_att.id,
                 "employee": first_att.employee.emp_id,
                 "employee_name": first_att.employee.name,
-                **employee_picture_fields(first_att.employee, request),
+                **employee_profile_picture_fields(first_att.employee, request),
                 "date": report_date.isoformat(),
                 "check_in": first_att.check_in.strftime('%I:%M:%S %p') if first_att.check_in else None,
                 "check_out": last_att.check_out.strftime('%I:%M:%S %p') if last_att.check_out else None,
@@ -2661,7 +3026,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                     "id": None,
                     "employee": employee.emp_id,
                     "employee_name": employee.name,
-                    **employee_picture_fields(employee, request),
+                    **employee_profile_picture_fields(employee, request),
                     "date": report_date.isoformat(),
                     "check_in": None,
                     "check_out": None,
@@ -2878,10 +3243,10 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         if err:
             return Response({"error": err}, status=status.HTTP_400_BAD_REQUEST)
 
-        data = build_employee_detailed_logs(employee, start_date, end_date)
+        data = build_employee_detailed_logs(employee, start_date, end_date, request)
         return Response(data)
 
-    @action(detail=False, methods=['post'], permission_classes=[IsAdmin])
+    @action(detail=False, methods=['post'], permission_classes=[ConfigurableAccess])
     def mark_absent(self, request):
         """Mark absent for employees who have no attendance and no approved leave.
 
@@ -3443,9 +3808,33 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         return resp
 
 class PaidLeaveViewSet(viewsets.ModelViewSet):
+    permission_module = 'leaves'
     queryset = PaidLeave.objects.all().order_by('-start_time')
     serializer_class = PaidLeaveSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [ConfigurableAccess]
+
+    def get_queryset(self):
+        queryset = super().get_queryset().select_related('employee')
+        emp_id = self.request.query_params.get('emp_id')
+        reason = self.request.query_params.get('reason')
+        approved_by = self.request.query_params.get('approved_by')
+        search = self.request.query_params.get('search', '').strip()
+        if emp_id:
+            queryset = queryset.filter(employee__emp_id=emp_id)
+        if reason:
+            queryset = queryset.filter(reason__icontains=reason.strip())
+        if approved_by:
+            queryset = queryset.filter(approved_by__icontains=approved_by.strip())
+        if search:
+            queryset = queryset.filter(
+                Q(employee__name__icontains=search)
+                | Q(employee__emp_id__icontains=search)
+                | Q(leave_type__icontains=search)
+                | Q(reason__icontains=search)
+                | Q(approved_by__icontains=search)
+            )
+        queryset = filter_created_at_params(queryset, self.request.query_params)
+        return queryset
 
     def perform_create(self, serializer):
         leave = serializer.save()
@@ -3467,6 +3856,12 @@ class PaidLeaveViewSet(viewsets.ModelViewSet):
                 'end_time': str(leave.end_time),
                 'reason': leave.reason
             }
+        )
+        create_permission_notifications(
+            'leave_created', 'Leave request submitted',
+            f"{emp_name} submitted a {leave.leave_type} leave request.",
+            {'leave_id': leave.id, 'employee_id': emp_id, 'start_time': leave.start_time.isoformat(),
+             'end_time': leave.end_time.isoformat(), 'reason': leave.reason},
         )
 
     def perform_update(self, serializer):
@@ -3536,6 +3931,11 @@ class PaidLeaveViewSet(viewsets.ModelViewSet):
                 },
             }
         )
+        create_permission_notifications(
+            'leave_approved', 'Leave request approved',
+            f"Leave request for {emp_name} was approved.",
+            {'leave_id': leave.id, 'employee_id': emp_id, 'approved_by': request.user.username},
+        )
         return Response(
             {"message": "Leave approved", "leave": PaidLeaveSerializer(leave).data}
         )
@@ -3548,6 +3948,8 @@ class PaidLeaveViewSet(viewsets.ModelViewSet):
         emp_id = leave.employee.emp_id if leave.employee else None
         leave_id = leave.id
         leave_type = leave.leave_type
+        leave_start = leave.start_time.isoformat()
+        leave_end = leave.end_time.isoformat()
         leave.delete()
         log_activity(
             request=request,
@@ -3560,6 +3962,12 @@ class PaidLeaveViewSet(viewsets.ModelViewSet):
             target_name=emp_name,
             details={'emp_id': emp_id, 'leave_type': leave_type}
         )
+        create_permission_notifications(
+            'leave_rejected', 'Leave request rejected',
+            f"Leave request for {emp_name} was rejected.",
+            {'leave_id': leave_id, 'employee_id': emp_id, 'leave_type': leave_type,
+             'start_time': leave_start, 'end_time': leave_end, 'rejected_by': request.user.username},
+        )
         return Response(
             {"message": "Leave request rejected"},
             status=status.HTTP_204_NO_CONTENT
@@ -3568,7 +3976,7 @@ class PaidLeaveViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def pending_approvals(self, request):
         """Get all pending leave requests"""
-        pending = PaidLeave.objects.filter(approved=False)
+        pending = PaidLeave.objects.filter(approved=False).select_related('employee')
         serializer = self.get_serializer(pending, many=True)
         return Response({
             "pending_count": pending.count(),
@@ -3594,10 +4002,13 @@ class ShiftPagination(PageNumberPagination):
 
 
 class ShiftViewSet(viewsets.ModelViewSet):
+    permission_module = 'shifts'
     queryset = Shift.objects.all()
     serializer_class = ShiftSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [ConfigurableAccess]
     pagination_class = ShiftPagination
+    filter_backends = [SearchFilter]
+    search_fields = ['name', 'description']
 
     def perform_create(self, serializer):
         shift = serializer.save()
@@ -3651,9 +4062,10 @@ class ShiftViewSet(viewsets.ModelViewSet):
 
 
 class HolidayViewSet(viewsets.ModelViewSet):
+    permission_module = 'holidays'
     queryset = Holiday.objects.all().order_by('date')
     serializer_class = HolidaySerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [ConfigurableAccess]
 
     def perform_create(self, serializer):
         holiday = serializer.save()
@@ -3708,11 +4120,17 @@ class HolidayViewSet(viewsets.ModelViewSet):
 
 
 class OvertimeViewSet(viewsets.ModelViewSet):
+    permission_module = 'overtime'
     queryset = Overtime.objects.all().order_by('-date', '-start_time')
     serializer_class = OvertimeSerializer
-    permission_classes = [IsAuthenticated]
-    filter_backends = (filters.DjangoFilterBackend,)
+    permission_classes = [ConfigurableAccess]
+    filter_backends = (filters.DjangoFilterBackend, SearchFilter)
     filterset_fields = ['date', 'employee__emp_id', 'status']
+    search_fields = ['employee__name', 'employee__emp_id', 'note', 'approved_by__username']
+
+    def get_queryset(self):
+        queryset = super().get_queryset().select_related('employee', 'approved_by')
+        return filter_created_at_params(queryset, self.request.query_params)
 
     def perform_create(self, serializer):
         ot = serializer.save()
@@ -3729,6 +4147,12 @@ class OvertimeViewSet(viewsets.ModelViewSet):
             target_id=ot.id,
             target_name=emp_name,
             details={'emp_id': emp_id, 'date': str(ot.date), 'hours': float(tot_hrs or 0), 'status': ot.status}
+        )
+        create_permission_notifications(
+            'overtime_created', 'Overtime submitted',
+            f"{emp_name} submitted an overtime request for {ot.date}.",
+            {'overtime_id': ot.id, 'employee_id': emp_id, 'date': str(ot.date),
+             'hours': float(tot_hrs or 0), 'status': ot.status},
         )
 
     def perform_update(self, serializer):
@@ -3803,6 +4227,12 @@ class OvertimeViewSet(viewsets.ModelViewSet):
                 },
             }
         )
+        create_permission_notifications(
+            'overtime_approved', 'Overtime approved',
+            f"Overtime for {emp_name} on {ot.date} was approved.",
+            {'overtime_id': ot.id, 'employee_id': ot.employee.emp_id if ot.employee else None,
+             'date': str(ot.date), 'approved_by': request.user.username},
+        )
         return Response(OvertimeSerializer(ot).data)
 
     @action(detail=True, methods=['post'])
@@ -3837,6 +4267,12 @@ class OvertimeViewSet(viewsets.ModelViewSet):
                     },
                 },
             }
+        )
+        create_permission_notifications(
+            'overtime_rejected', 'Overtime rejected',
+            f"Overtime for {emp_name} on {ot.date} was rejected.",
+            {'overtime_id': ot.id, 'employee_id': ot.employee.emp_id if ot.employee else None,
+             'date': str(ot.date), 'rejected_by': request.user.username},
         )
         return Response(OvertimeSerializer(ot).data)
 
@@ -4272,7 +4708,8 @@ class ExcelRenderer(BaseRenderer):
 
 
 class ComprehensiveReportView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [ConfigurableAccess]
+    permission_module = 'reports'
     renderer_classes = [JSONRenderer, ExcelRenderer]
 
     def get(self, request):
@@ -4725,6 +5162,7 @@ class ActivityLogPagination(PageNumberCompatPagination):
 
 
 class ActivityLogViewSet(viewsets.ReadOnlyModelViewSet):
+    permission_module = 'activities'
     """
     ViewSet for viewing Activity Logs across the portal.
     Endpoints:
@@ -4735,7 +5173,7 @@ class ActivityLogViewSet(viewsets.ReadOnlyModelViewSet):
     """
     queryset = ActivityLog.objects.all().select_related('actor')
     serializer_class = ActivityLogSerializer
-    permission_classes = [IsAdmin]
+    permission_classes = [ConfigurableAccess]
     filter_backends = (filters.DjangoFilterBackend,)
     filterset_class = ActivityLogFilter
     pagination_class = ActivityLogPagination

@@ -4,8 +4,9 @@ from django.utils import timezone
 from django.urls import reverse
 from .models import (
     Employee, EmployeeDocument, Attendance, PaidLeave, Shift, UserAccessLevel,
+    UiModule, AccessPermission, PermissionRole,
     UserProfile, EmployeeShiftHistory, Holiday, Overtime, Salary,
-    ActivityLog,
+    ActivityLog, Notification,
     get_overtime_max_allowed, get_employee_shift_times,
 )
 from datetime import datetime, timedelta
@@ -196,6 +197,31 @@ class RegisterSerializer(serializers.Serializer):
         return {'user': user, 'employee': employee}
 
 
+class UiModuleSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = UiModule
+        fields = ['id', 'key', 'name', 'is_active', 'sort_order']
+
+
+class AccessPermissionSerializer(serializers.ModelSerializer):
+    module = serializers.SlugRelatedField(slug_field='key', read_only=True)
+
+    class Meta:
+        model = AccessPermission
+        fields = ['id', 'slug', 'display_name', 'module', 'is_active']
+
+
+class PermissionRoleSerializer(serializers.ModelSerializer):
+    modules_detail = UiModuleSerializer(source='allowed_modules', many=True, read_only=True)
+    permissions_detail = AccessPermissionSerializer(source='permissions', many=True, read_only=True)
+
+    class Meta:
+        model = PermissionRole
+        fields = ['id', 'name', 'allowed_modules', 'modules_detail', 'permissions',
+                  'permissions_detail', 'default_module', 'is_system', 'created_at', 'updated_at']
+        read_only_fields = ['is_system', 'created_at', 'updated_at']
+
+
 class UserAccessLevelSerializer(serializers.ModelSerializer):
     user = serializers.PrimaryKeyRelatedField(read_only=True)
     username = serializers.CharField(source='user.username', required=False)
@@ -204,7 +230,17 @@ class UserAccessLevelSerializer(serializers.ModelSerializer):
     last_name = serializers.CharField(source='user.last_name', required=False, allow_null=True, allow_blank=True)
     password = serializers.CharField(write_only=True, required=False, allow_null=True, allow_blank=True, min_length=8)
     profile_img = serializers.SerializerMethodField()
-    can_approve_late = serializers.BooleanField(required=False)
+    permission_role = serializers.PrimaryKeyRelatedField(queryset=PermissionRole.objects.all(), required=False, allow_null=True)
+    permission_role_name = serializers.CharField(source='permission_role.name', read_only=True, allow_null=True)
+    extra_permissions_detail = AccessPermissionSerializer(source='extra_permissions', many=True, read_only=True)
+    denied_permissions_detail = AccessPermissionSerializer(source='denied_permissions', many=True, read_only=True)
+    effective_permissions = serializers.SerializerMethodField()
+    extra_permissions = serializers.PrimaryKeyRelatedField(
+        queryset=AccessPermission.objects.all(), many=True, required=False,
+    )
+    denied_permissions = serializers.PrimaryKeyRelatedField(
+        queryset=AccessPermission.objects.all(), many=True, required=False,
+    )
 
     address = serializers.CharField(required=False, allow_null=True, allow_blank=True, write_only=True)
     r_address = serializers.CharField(required=False, allow_null=True, allow_blank=True, write_only=True)
@@ -220,7 +256,9 @@ class UserAccessLevelSerializer(serializers.ModelSerializer):
         model = UserAccessLevel
         fields = [
             'id', 'user', 'username', 'email', 'first_name', 'last_name', 'password',
-            'profile_img', 'role', 'can_approve_late', 'address', 'r_address', 'r_phone', 'relative',
+            'profile_img', 'permission_role', 'permission_role_name',
+            'extra_permissions', 'extra_permissions_detail', 'denied_permissions',
+            'denied_permissions_detail', 'effective_permissions', 'address', 'r_address', 'r_phone', 'relative',
             'phone', 'CNIC', 'designation', 'start_time', 'end_time',
             'created_at', 'updated_at'
         ]
@@ -246,6 +284,13 @@ class UserAccessLevelSerializer(serializers.ModelSerializer):
             pass
 
         return None
+
+    def get_effective_permissions(self, obj):
+        role_ids = set(obj.permission_role.permissions.filter(is_active=True).values_list('id', flat=True)) if obj.permission_role else set()
+        grants = set(obj.extra_permissions.filter(is_active=True).values_list('id', flat=True))
+        denies = set(obj.denied_permissions.values_list('id', flat=True))
+        ids = role_ids.union(grants) - denies
+        return list(AccessPermission.objects.filter(id__in=ids, is_active=True).order_by('slug').values_list('slug', flat=True))
 
     def update(self, instance, validated_data):
         user_data = validated_data.pop('user', {})
@@ -303,7 +348,11 @@ class CreateAdminManagerSerializer(serializers.Serializer):
     password = serializers.CharField(write_only=True, min_length=8)
     first_name = serializers.CharField(max_length=150, required=False, allow_null=True, allow_blank=True)
     last_name = serializers.CharField(max_length=150, required=False, allow_null=True, allow_blank=True)
-    role = serializers.ChoiceField(choices=['admin', 'manager'], default='manager')
+    # `role` remains an optional compatibility alias; new clients should send permission_role.
+    role = serializers.ChoiceField(choices=['admin', 'manager'], required=False)
+    permission_role = serializers.PrimaryKeyRelatedField(
+        queryset=PermissionRole.objects.all(), required=False,
+    )
     profile_img = serializers.ImageField(required=False, allow_null=True)
 
     def validate_username(self, value):
@@ -321,13 +370,22 @@ class CreateAdminManagerSerializer(serializers.Serializer):
         return value
 
     def create(self, validated_data):
-        role = validated_data.pop('role')
+        legacy_role = validated_data.pop('role', None)
+        permission_role = validated_data.pop('permission_role', None)
+        if legacy_role is None:
+            legacy_role = 'admin' if permission_role and permission_role.name.lower() == 'administrator' else 'manager'
+        if permission_role is None:
+            default_role_name = 'Administrator' if legacy_role == 'admin' else 'Manager'
+            permission_role = PermissionRole.objects.filter(name=default_role_name).first()
         profile_img = validated_data.pop('profile_img', None)
         if 'email' not in validated_data or validated_data['email'] is None:
             validated_data['email'] = ''
 
         user = User.objects.create_user(**validated_data)
-        UserAccessLevel.objects.update_or_create(user=user, defaults={'role': role})
+        UserAccessLevel.objects.update_or_create(
+            user=user,
+            defaults={'role': legacy_role, 'permission_role': permission_role},
+        )
 
         if profile_img:
             UserProfile.objects.create(user=user, profile_img=profile_img)
@@ -594,14 +652,16 @@ class AttendanceSerializer(serializers.ModelSerializer):
     total_hours_value = serializers.SerializerMethodField()
     is_late = serializers.ReadOnlyField()
     employee_name = serializers.CharField(source='employee.name', read_only=True)
-    show_pic = serializers.SerializerMethodField()
     gender = serializers.CharField(source='employee.gender', read_only=True)
     age = serializers.SerializerMethodField()
     email = serializers.EmailField(source='employee.email', read_only=True)
     education = serializers.CharField(source='employee.education', read_only=True)
-    display_img = serializers.SerializerMethodField()
+    profile_img = serializers.SerializerMethodField()
     late_approved_by_username = serializers.CharField(
         source='late_approved_by.username', read_only=True, allow_null=True
+    )
+    late_rejected_by_username = serializers.CharField(
+        source='late_rejected_by.username', read_only=True, allow_null=True
     )
     check_in_time = serializers.TimeField(write_only=True, input_formats=['%I:%M:%S %p', '%I:%M %p', '%H:%M:%S', '%H:%M'])
     check_out_time = serializers.TimeField(write_only=True, input_formats=['%I:%M:%S %p', '%I:%M %p', '%H:%M:%S', '%H:%M'], required=False, allow_null=True)
@@ -612,14 +672,18 @@ class AttendanceSerializer(serializers.ModelSerializer):
         model = Attendance
         fields = [
             'id', 'employee', 'employee_name', 'date', 'check_in', 'check_out',
-            'show_pic', 'display_img', 'gender', 'age', 'email', 'education',
+            'profile_img', 'gender', 'age', 'email', 'education',
             'check_in_time', 'check_out_time', 'message_late', 'status', 'total_hours', 'is_late',
             'late_approved', 'late_approved_by', 'late_approved_by_username', 'late_approved_at',
+            'late_approval_reason', 'late_rejected', 'late_rejected_by',
+            'late_rejected_by_username', 'late_rejected_at', 'late_rejection_reason',
             'total_hours_value', 'created_at', 'updated_at'
         ]
         read_only_fields = [
             'created_at', 'updated_at', 'check_in', 'check_out', 'status',
             'late_approved', 'late_approved_by', 'late_approved_at',
+            'late_approval_reason', 'late_rejected', 'late_rejected_by',
+            'late_rejected_at', 'late_rejection_reason',
         ]
 
     def to_representation(self, instance):
@@ -639,17 +703,14 @@ class AttendanceSerializer(serializers.ModelSerializer):
             return obj.check_in.strftime('%I:%M:%S %p')
         return None
 
-    def get_show_pic(self, obj):
-        return bool(obj.employee.show_pic and obj.employee.display_img)
-
     def get_age(self, obj):
         return obj.employee.calculated_age
 
-    def get_display_img(self, obj):
+    def get_profile_img(self, obj):
         employee = obj.employee
-        if not employee.show_pic or not employee.display_img:
+        if not employee.profile_img:
             return None
-        image_url = employee.display_img.url
+        image_url = employee.profile_img.url
         request = self.context.get('request')
         return request.build_absolute_uri(image_url) if request else image_url
 
@@ -711,6 +772,11 @@ class AttendanceSerializer(serializers.ModelSerializer):
             instance.late_approved = False
             instance.late_approved_by = None
             instance.late_approved_at = None
+            instance.late_approval_reason = None
+            instance.late_rejected = False
+            instance.late_rejected_by = None
+            instance.late_rejected_at = None
+            instance.late_rejection_reason = None
         if check_in_time is not None:
             validated_data['check_in'] = datetime.combine(date, check_in_time)
         if check_out_time:
@@ -721,6 +787,7 @@ class AttendanceSerializer(serializers.ModelSerializer):
 
 class PaidLeaveSerializer(serializers.ModelSerializer):
     employee_name = serializers.CharField(source='employee.name', read_only=True)
+    profile_img = serializers.SerializerMethodField()
     duration_days = serializers.ReadOnlyField()
     employee = serializers.SlugRelatedField(slug_field='emp_id', queryset=Employee.objects.all())
 
@@ -728,10 +795,18 @@ class PaidLeaveSerializer(serializers.ModelSerializer):
         model = PaidLeave
         fields = [
             'id', 'employee', 'employee_name', 'leave_type', 'start_time',
-            'end_time', 'reason', 'approved', 'approved_by', 'duration_days',
+            'profile_img', 'end_time', 'reason', 'approved', 'approved_by', 'duration_days',
             'created_at', 'updated_at'
         ]
         read_only_fields = ['created_at', 'updated_at']
+
+    def get_profile_img(self, obj):
+        employee = obj.employee
+        if not employee.profile_img:
+            return None
+        image_url = employee.profile_img.url
+        request = self.context.get('request')
+        return request.build_absolute_uri(image_url) if request else image_url
 
     def validate(self, attrs):
         if attrs['start_time'] >= attrs['end_time']:
@@ -747,6 +822,7 @@ class HolidaySerializer(serializers.ModelSerializer):
 
 class OvertimeSerializer(serializers.ModelSerializer):
     employee_name = serializers.CharField(source='employee.name', read_only=True)
+    profile_img = serializers.SerializerMethodField()
     total_hours = serializers.ReadOnlyField()
     approved_by_name = serializers.CharField(source='approved_by.username', read_only=True, allow_null=True)
     employee = serializers.SlugRelatedField(slug_field='emp_id', queryset=Employee.objects.all())
@@ -754,12 +830,20 @@ class OvertimeSerializer(serializers.ModelSerializer):
     class Meta:
         model = Overtime
         fields = [
-            'id', 'employee', 'employee_name', 'date',
+            'id', 'employee', 'employee_name', 'profile_img', 'date',
             'start_time', 'end_time', 'total_hours',
             'approved_by', 'approved_by_name',
             'status', 'note', 'created_at', 'updated_at'
         ]
         read_only_fields = ['created_at', 'updated_at', 'approved_by', 'status']
+
+    def get_profile_img(self, obj):
+        employee = obj.employee
+        if not employee.profile_img:
+            return None
+        image_url = employee.profile_img.url
+        request = self.context.get('request')
+        return request.build_absolute_uri(image_url) if request else image_url
 
     def validate(self, attrs):
         employee = attrs.get('employee')
@@ -824,6 +908,13 @@ class ComprehensiveReportInputSerializer(serializers.Serializer):
         if (attrs['end_date'] - attrs['start_date']).days > 90:
             raise serializers.ValidationError("Date range cannot exceed 90 days")
         return attrs
+
+
+class NotificationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Notification
+        fields = ['id', 'event_type', 'title', 'message', 'data', 'is_read', 'created_at', 'read_at']
+        read_only_fields = fields
 
 
 class ActivityLogSerializer(serializers.ModelSerializer):

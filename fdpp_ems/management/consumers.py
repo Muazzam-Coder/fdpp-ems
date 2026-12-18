@@ -7,7 +7,7 @@ from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
 from django.db import close_old_connections
 from .models import (
-    Employee, Attendance, InactiveAttendanceAttempt,
+    Employee, Attendance, InactiveAttendanceAttempt, UserAccessLevel,
     get_employee_shift_times, get_overtime_max_allowed, get_duty_date_for_check_in
 )
 from datetime import datetime, timedelta
@@ -293,3 +293,67 @@ class BiometricConsumer(AsyncWebsocketConsumer):
             return attendance_info
         except Exception as e:
             return {"type": "error", "error": str(e), "emp_id": emp_id}
+
+
+class NotificationConsumer(AsyncWebsocketConsumer):
+    """Private user notification stream; only users with notifications.view connect."""
+
+    @database_sync_to_async
+    def _can_receive_notifications(self, user):
+        if not user or not user.is_authenticated:
+            return False
+        # Superusers bypass feature grants and denials, including for future
+        # notification permission catalog entries.
+        if user.is_superuser:
+            return True
+        try:
+            access = UserAccessLevel.objects.select_related('permission_role').get(user=user)
+        except UserAccessLevel.DoesNotExist:
+            return False
+        granted = set()
+        if access.permission_role:
+            granted.update(access.permission_role.permissions.filter(is_active=True).values_list('slug', flat=True))
+        granted.update(access.extra_permissions.filter(is_active=True).values_list('slug', flat=True))
+        denied = set(access.denied_permissions.values_list('slug', flat=True))
+        return 'notifications.view' in (granted - denied)
+
+    async def connect(self):
+        user = self.scope.get('user')
+        if not user or not user.is_authenticated:
+            await self.accept()
+            await self.send(text_data=json.dumps({
+                'type': 'error', 'code': 4401,
+                'message': 'Authentication token is missing or invalid.',
+            }))
+            await self.close(code=4401)
+            return
+        if not await self._can_receive_notifications(user):
+            await self.accept()
+            await self.send(text_data=json.dumps({
+                'type': 'error', 'code': 4403,
+                'message': 'The notifications.view permission is required.',
+            }))
+            await self.close(code=4403)
+            return
+        self.notification_group = f'notifications_user_{user.pk}'
+        await self.accept()
+        await self.channel_layer.group_add(self.notification_group, self.channel_name)
+        await self.send(text_data=json.dumps({
+            'type': 'connection',
+            'message': 'Connected to notifications',
+        }))
+
+    async def disconnect(self, close_code):
+        group = getattr(self, 'notification_group', None)
+        if group:
+            await self.channel_layer.group_discard(group, self.channel_name)
+
+    async def receive(self, text_data=None, bytes_data=None):
+        # Notifications are server-pushed; client messages are intentionally ignored.
+        return
+
+    async def notification_event(self, event):
+        await self.send(text_data=json.dumps({
+            'type': 'notification',
+            'data': event.get('data', {}),
+        }, default=str))

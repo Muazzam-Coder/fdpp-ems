@@ -1,26 +1,65 @@
 from django.contrib import admin
-from .models import Employee, Attendance, PaidLeave, Shift, UserAccessLevel, EmployeeShiftHistory, Holiday, Overtime, Salary
+from .models import (
+    Employee, Attendance, PaidLeave, Shift, UserAccessLevel, EmployeeShiftHistory,
+    Holiday, Overtime, Salary, UiModule, AccessPermission, PermissionRole,
+)
 
 
 @admin.register(UserAccessLevel)
 class UserAccessLevelAdmin(admin.ModelAdmin):
-    list_display = ['user', 'role', 'can_approve_late', 'created_at']
-    list_filter = ['role', 'can_approve_late', 'created_at']
-    search_fields = ['user__username', 'user__email']
+    list_display = ['user', 'permission_role', 'extra_permission_count', 'denied_permission_count', 'created_at']
+    list_filter = ['permission_role', 'created_at']
+    search_fields = ['user__username', 'user__email', 'permission_role__name']
     readonly_fields = ['created_at', 'updated_at']
+    autocomplete_fields = ['user', 'permission_role']
+    filter_horizontal = ['extra_permissions', 'denied_permissions']
     
     fieldsets = (
         ('User', {
             'fields': ['user']
         }),
         ('Access Level', {
-            'fields': ['role', 'can_approve_late']
+            'fields': ['permission_role', 'extra_permissions', 'denied_permissions']
         }),
         ('Timestamps', {
             'fields': ['created_at', 'updated_at'],
             'classes': ['collapse']
         }),
     )
+
+    @admin.display(description='Extra permissions')
+    def extra_permission_count(self, obj):
+        return obj.extra_permissions.count()
+
+    @admin.display(description='Denied permissions')
+    def denied_permission_count(self, obj):
+        return obj.denied_permissions.count()
+
+
+@admin.register(UiModule)
+class UiModuleAdmin(admin.ModelAdmin):
+    list_display = ['key', 'name', 'is_active', 'sort_order']
+    list_filter = ['is_active']
+    search_fields = ['key', 'name']
+    ordering = ['sort_order', 'name']
+
+
+@admin.register(AccessPermission)
+class AccessPermissionAdmin(admin.ModelAdmin):
+    list_display = ['slug', 'display_name', 'module', 'is_active']
+    list_filter = ['module', 'is_active']
+    search_fields = ['slug', 'display_name', 'module__name']
+    autocomplete_fields = ['module']
+
+
+@admin.register(PermissionRole)
+class PermissionRoleAdmin(admin.ModelAdmin):
+    list_display = ['name', 'default_module', 'is_system', 'updated_at']
+    list_filter = ['is_system', 'allowed_modules']
+    search_fields = ['name']
+    autocomplete_fields = ['default_module']
+    filter_horizontal = ['allowed_modules', 'permissions']
+    readonly_fields = ['created_at', 'updated_at']
 
 
 @admin.register(Employee)

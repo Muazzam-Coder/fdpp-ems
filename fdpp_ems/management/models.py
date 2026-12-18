@@ -50,6 +50,16 @@ class UserAccessLevel(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='access_level')
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='manager')
     can_approve_late = models.BooleanField(default=False)
+    permission_role = models.ForeignKey(
+        'PermissionRole', null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='users',
+    )
+    extra_permissions = models.ManyToManyField(
+        'AccessPermission', blank=True, related_name='user_grants',
+    )
+    denied_permissions = models.ManyToManyField(
+        'AccessPermission', blank=True, related_name='user_denials',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -59,6 +69,74 @@ class UserAccessLevel(models.Model):
 
     def __str__(self):
         return f"{self.user.username} - {self.get_role_display()}"
+
+
+class UiModule(models.Model):
+    key = models.SlugField(max_length=80, unique=True)
+    name = models.CharField(max_length=100)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ['sort_order', 'name']
+
+    def __str__(self):
+        return self.name
+
+
+class AccessPermission(models.Model):
+    slug = models.SlugField(max_length=120, unique=True)
+    display_name = models.CharField(max_length=120)
+    module = models.ForeignKey(UiModule, on_delete=models.CASCADE, related_name='permissions')
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['module__sort_order', 'display_name']
+
+    def __str__(self):
+        return self.slug
+
+
+class PermissionRole(models.Model):
+    name = models.CharField(max_length=100, unique=True)
+    allowed_modules = models.ManyToManyField(UiModule, blank=True, related_name='roles')
+    permissions = models.ManyToManyField(AccessPermission, blank=True, related_name='roles')
+    default_module = models.ForeignKey(
+        UiModule, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='default_for_roles',
+    )
+    is_system = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return self.name
+
+
+class Notification(models.Model):
+    EVENT_CHOICES = [
+        ('leave_created', 'Leave Created'),
+        ('leave_approved', 'Leave Approved'),
+        ('leave_rejected', 'Leave Rejected'),
+        ('overtime_created', 'Overtime Created'),
+        ('overtime_approved', 'Overtime Approved'),
+        ('overtime_rejected', 'Overtime Rejected'),
+    ]
+    recipient = models.ForeignKey(User, on_delete=models.CASCADE, related_name='notifications')
+    event_type = models.CharField(max_length=40, choices=EVENT_CHOICES, db_index=True)
+    title = models.CharField(max_length=180)
+    message = models.TextField()
+    data = models.JSONField(default=dict, blank=True)
+    is_read = models.BooleanField(default=False, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    read_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+        indexes = [models.Index(fields=['recipient', 'is_read', '-created_at'])]
+
+    def __str__(self):
+        return f'{self.event_type} for {self.recipient.username}'
 
 # User Profile Model (for admin/manager profile pictures)
 class UserProfile(models.Model):
@@ -582,6 +660,14 @@ class Attendance(models.Model):
         related_name='approved_late_attendances'
     )
     late_approved_at = models.DateTimeField(null=True, blank=True)
+    late_approval_reason = models.TextField(null=True, blank=True)
+    late_rejected = models.BooleanField(default=False)
+    late_rejected_by = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='rejected_late_attendances'
+    )
+    late_rejected_at = models.DateTimeField(null=True, blank=True)
+    late_rejection_reason = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
 
@@ -743,6 +829,7 @@ class ActivityLog(models.Model):
         ('attendance_update', 'Attendance Updated'),
         ('attendance_delete', 'Attendance Deleted'),
         ('late_approve', 'Late Arrival Approved'),
+        ('late_reject', 'Late Arrival Rejected'),
 
         # Leave
         ('leave_apply', 'Leave Applied'),
